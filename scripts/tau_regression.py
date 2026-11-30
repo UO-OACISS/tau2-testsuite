@@ -14,12 +14,14 @@ import shlex
 import signal
 #import cgi
 import html
+import math
 import configs
 from tests import *
 from subprocess import check_output
 import subprocess
 import shutil
 import tempfile
+import threading
 import time
 
 errorsFound = 0
@@ -195,7 +197,7 @@ def _proc_state(pid):
     except Exception:
         return None
 
-def system(command, timeout=720, details=True, reportError=True, reportTime=True):
+def system(command, timeout=720, details=True, reportError=True, reportTime=True, warningCapture=None):
     detStart = ""
     detMid = ""
     detEnd = ""
@@ -221,15 +223,68 @@ def system(command, timeout=720, details=True, reportError=True, reportTime=True
     sys.stdout.flush()
     
     # Launch process in its own session/group to prevent cross-contamination
-    proc = subprocess.Popen(
-        full_command, 
-        shell=True,
-        executable="/bin/bash",
-        stdout=sys.stdout, 
-        stderr=sys.stderr,
-        env=custom_env,
-        start_new_session=True 
-    )
+    if warningCapture is not None:
+        proc = subprocess.Popen(
+            full_command,
+            shell=True,
+            executable="/bin/bash",
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=custom_env,
+            start_new_session=True
+        )
+        marker = warningCapture.get("marker", "")
+        max_samples = warningCapture.get("max_samples", 5)
+
+        def _stream_and_scan(pipe):
+            fd = pipe.fileno()
+            buf = ""
+            out_buf = getattr(sys.stdout, "buffer", None)
+            try:
+                while True:
+                    chunk = os.read(fd, 8192)
+                    if not chunk:
+                        break
+                    if out_buf is not None:
+                        out_buf.write(chunk)
+                        out_buf.flush()
+                    else:
+                        sys.stdout.write(chunk.decode("utf-8", errors="replace"))
+                        sys.stdout.flush()
+                    if marker:
+                        buf += chunk.decode("utf-8", errors="replace")
+                        lines = buf.splitlines(keepends=True)
+                        if lines and not lines[-1].endswith(("\n", "\r")):
+                            buf = lines.pop()
+                        else:
+                            buf = ""
+                        for ln in lines:
+                            if marker in ln:
+                                warningCapture["count"] = warningCapture.get("count", 0) + 1
+                                samples = warningCapture.setdefault("samples", [])
+                                if len(samples) < max_samples:
+                                    samples.append(ln.strip())
+                if marker and buf and marker in buf:
+                    warningCapture["count"] = warningCapture.get("count", 0) + 1
+                    samples = warningCapture.setdefault("samples", [])
+                    if len(samples) < max_samples:
+                        samples.append(buf.strip())
+            except OSError:
+                pass
+
+        reader_thread = threading.Thread(target=_stream_and_scan, args=(proc.stdout,), daemon=True)
+        reader_thread.start()
+    else:
+        proc = subprocess.Popen(
+            full_command, 
+            shell=True,
+            executable="/bin/bash",
+            stdout=sys.stdout, 
+            stderr=sys.stderr,
+            env=custom_env,
+            start_new_session=True 
+        )
+        reader_thread = None
     
     timed_out = False
     try:
@@ -285,6 +340,13 @@ def system(command, timeout=720, details=True, reportError=True, reportTime=True
             # a queued allocation and exiting 1).  Normalise to 124 so callers
             # and error reporting always recognise this as a timeout.
             retval = 124
+
+    if reader_thread is not None:
+        reader_thread.join(timeout=5)
+        try:
+            proc.stdout.close()
+        except Exception:
+            pass
             
     print("</pre>" + detEnd)
     
@@ -297,8 +359,8 @@ def system(command, timeout=720, details=True, reportError=True, reportTime=True
     return retval
 
 # 3 minute system call (historically 2 minutes)
-def system2Min(command):
-    return system(command, 180)
+def system2Min(command, warningCapture=None):
+    return system(command, 180, warningCapture=warningCapture)
 
 # Quiet system call
 def systemq(command):
@@ -323,25 +385,29 @@ def getEnvString(config):
         envString += '\'' + str(key) + '=' + str(value) + '\'' + ':'
     return envString
 
-def executeSequential(command, config):
+def executeSequential(command, config, warningCapture=None):
     envString = getEnvString(config)
     if (envString):
         retval = system2Min(config.seqBefore + " --env " +
-                            envString + " " + command + " " + config.seqAfter)
+                            envString + " " + command + " " + config.seqAfter,
+                            warningCapture=warningCapture)
     else:
         retval = system2Min(config.seqBefore + " " +
-                            command + " " + config.seqAfter)
+                            command + " " + config.seqAfter,
+                            warningCapture=warningCapture)
     return retval
 
-def executeMpi(command, config):
+def executeMpi(command, config, warningCapture=None):
     envString = getEnvString(config)
     # systemq("env")
     if (envString):
         retval = system2Min(config.mpiBefore + " --env " +
-                            envString + " " + command + " " + config.mpiAfter)
+                            envString + " " + command + " " + config.mpiAfter,
+                            warningCapture=warningCapture)
     else:
         retval = system2Min(config.mpiBefore + " " +
-                            command + " " + config.mpiAfter)
+                            command + " " + config.mpiAfter,
+                            warningCapture=warningCapture)
     return retval
 
 def chdir(directory):
@@ -1315,7 +1381,761 @@ def namestr(obj, namespace):
 
 
 
-def CheckOutput(config, hasTrace, hasProfile, useXml, testName, testType):
+# Upper bound for plausible PAPI counter readings in a short regression test.
+# Values >= 1e15 strongly indicate unsigned wraparound (~1.84e19), scaling
+# blowups (~1.44e17), or corrupted memory rather than a real hardware counter
+# measurement (even 180s at 5 GHz is < 1e12).
+_PAPI_MAX_SANE_VALUE = 1e15
+
+# Under TAU_PAPI_MULTIPLEXING=1, Linux perf_event time-slice rescaling
+# (C_hat = C_raw * time_enabled / time_running) and DERIVED_SUB presets can
+# produce negative deltas on routines whose local event rate is below the
+# program average or that beat against the kernel's 4 ms mux timer (observed
+# up to ~26% of app_incl in periodic MPI codes like NPB-BT).  Use a generous
+# 100% relative bound (with a 10,000 floor for low-count / DERIVED_SUB metrics)
+# so healthy multiplexing jitter never flakes while real counter corruption
+# (e.g. -2^47, wraparound >= 1e15, or broken exclusive-sum conservation) is
+# still caught hard.
+_PAPI_MULTIPLEX_NEG_FLOOR = 10000.0
+_PAPI_MULTIPLEX_NEG_REL = 1.0
+
+# Exact warning prefix emitted by TAU (Profiler.cpp) at most once per process
+# when any called routine has a negative exclusive or inclusive profile value.
+_TAU_NEG_PROFILE_WARNING_MARKER = "TAU: Warning: Negative profile value detected"
+
+_NON_FLAT_PROFILE_GROUPS = frozenset({
+    "TAU_CALLPATH",
+    "TAU_SAMPLE",
+    "TAU_SAMPLE_CONTEXT",
+    "TAU_UNWIND",
+})
+_NON_FLAT_NAME_PREFIXES = (
+    "[SAMPLE]",
+    "[CONTEXT]",
+    "[UNWIND]",
+    "[SUMMARY]",
+    "[INTERMEDIATE]",
+)
+
+_NON_PAPI_METRICS = frozenset({
+    "TIME",
+    "GET_TIME_OF_DAY",
+    "P_WALL_CLOCK_TIME",
+    "P_VIRTUAL_TIME",
+    "LINUX_TIMERS",
+    "BGL_TIMERS",
+    "BGP_TIMERS",
+    "BGQ_TIMERS",
+    "CRAY_TIMERS",
+    "CLOCK_GET_TIME",
+    "CPU_TIME",
+    "MEMORY_DELTA",
+})
+
+_PAPI_PROFILE_HEADER_RE = re.compile(r"^\d+\s+templated_functions_(.*)")
+_PAPI_PROFILE_ROW_RE = re.compile(
+    r'^(".*?")\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+GROUP=(?:"([^"]*)"|(\S+))'
+)
+
+
+def _is_env_truthy(var_name, resolvedEnv=None):
+    """Return True if an environment flag is enabled in resolvedEnv or os.environ."""
+    if resolvedEnv is not None and var_name in resolvedEnv:
+        val = str(resolvedEnv[var_name])
+    else:
+        val = str(os.environ.get(var_name, ""))
+    return val.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _is_papi_multiplexing_enabled(resolvedEnv=None):
+    return _is_env_truthy("TAU_PAPI_MULTIPLEXING", resolvedEnv)
+
+
+def _is_tau_compensate_enabled(resolvedEnv=None):
+    return _is_env_truthy("TAU_COMPENSATE", resolvedEnv)
+
+
+def _is_flat_profile_row(disp_name, group=""):
+    """Return True if a profile row is a flat (non-callpath, non-sample) routine."""
+    if " => " in disp_name or disp_name.startswith(_NON_FLAT_NAME_PREFIXES):
+        return False
+    if group:
+        gparts = {g.strip() for g in group.split("|") if g.strip()}
+        if gparts & _NON_FLAT_PROFILE_GROUPS:
+            return False
+    return True
+
+
+def _extract_papi_metrics(config, resolvedEnv=None):
+    """Return the list of PAPI metric names requested by TAU_METRICS for a run."""
+    if not getattr(config, "papi", ""):
+        return []
+    metrics_str = ""
+    if resolvedEnv and "TAU_METRICS" in resolvedEnv:
+        metrics_str = resolvedEnv["TAU_METRICS"]
+    else:
+        metrics_str = os.environ.get("TAU_METRICS", "")
+    if not metrics_str:
+        return []
+
+    cfg_metrics = {
+        t.strip()
+        for t in re.split(r"(?<!:):(?!:)", getattr(config, "metrics", "") or "")
+        if t.strip()
+    }
+
+    papi_metrics = []
+    for raw_tok in re.split(r"(?<!:):(?!:)", metrics_str):
+        tok = raw_tok.strip()
+        if not tok:
+            continue
+        upper = tok.upper()
+        if upper in _NON_PAPI_METRICS or upper.startswith(("CUDA.", "CUPTI", "ROCM")):
+            continue
+        if upper.startswith("PAPI_") or "::" in tok or tok in cfg_metrics:
+            if tok not in papi_metrics:
+                papi_metrics.append(tok)
+    return papi_metrics
+
+
+def _parse_tau_profile_rows(filepath):
+    """Parse header metric name and (func, calls, subrs, excl, incl, group) rows.
+
+    Unlike tau_diff.TauProfile, numeric fields are matched as arbitrary non-space
+    tokens and converted with float() so that NaN / Inf values are surfaced
+    rather than silently skipped.
+    """
+    metric_name = None
+    rows = []
+    in_user_events = False
+    with open(filepath, "r", encoding="utf-8", errors="replace") as fh:
+        for raw_line in fh:
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if re.match(r"^\d+\s+userevents", line):
+                in_user_events = True
+                continue
+            if in_user_events:
+                continue
+            if metric_name is None:
+                hm = _PAPI_PROFILE_HEADER_RE.match(line)
+                if hm:
+                    metric_name = hm.group(1).strip()
+                    continue
+            rm = _PAPI_PROFILE_ROW_RE.match(line)
+            if rm:
+                func_name = rm.group(1)
+                calls = float(rm.group(2))
+                subrs = float(rm.group(3))
+                excl = float(rm.group(4))
+                incl = float(rm.group(5))
+                group = rm.group(7) if rm.group(7) is not None else (rm.group(8) or "")
+                rows.append((func_name, calls, subrs, excl, incl, group))
+    return metric_name, rows
+
+
+def _validate_papi_rows(
+    metric,
+    source_label,
+    rows,
+    testName,
+    multiplexed=False,
+    is_main_thread=True,
+    check_excl_sum=True,
+):
+    """Validate cogency of parsed PAPI counter rows for one profile/thread.
+
+    Non-multiplexed runs enforce strict monotonicity (every Excl and Incl >= 0).
+    Multiplexed runs (TAU_PAPI_MULTIPLEXING=1) tolerate per-routine negative
+    rescaling/DERIVED_SUB deltas up to max(10000, 1.0 * ref_total), and tolerate
+    tiny DERIVED_SUB negative '.TAU application' totals within -10000 when other
+    routines on the thread recorded positive counts, while still hard-failing on
+    NaN/Inf, >= 1e15 corruption, dead/all-zero counters, gross top-level
+    negatives, and exclusive-sum conservation mismatches.
+
+    Returns (had_error, max_incl, top_func).
+    """
+    had_error = False
+    if not rows:
+        error(
+            f"PAPI sanity check failed ({testName}): no function entries in "
+            f"{html.escape(source_label)} for metric '{html.escape(metric)}'"
+        )
+        return True, 0.0, ""
+
+    total_calls = 0.0
+    max_incl = 0.0
+    top_func = ""
+    has_app_row = False
+    app_incl = 0.0
+    flat_excl_sum = 0.0
+    flat_row_count = 0
+
+    non_finite_samples = []
+    finite_rows = []
+
+    for row in rows:
+        if len(row) >= 6:
+            func_name, calls, _subrs, excl, incl, group = row[:6]
+        else:
+            func_name, calls, _subrs, excl, incl = row[:5]
+            group = ""
+        disp = func_name.strip('"')
+        if not (math.isfinite(calls) and math.isfinite(excl) and math.isfinite(incl)):
+            if len(non_finite_samples) < 3:
+                non_finite_samples.append(f"{disp} (Excl={excl}, Incl={incl})")
+            continue
+        total_calls += calls
+        if incl > max_incl:
+            max_incl = incl
+            top_func = disp
+        if disp == ".TAU application":
+            has_app_row = True
+            app_incl = incl
+        if _is_flat_profile_row(disp, group):
+            flat_excl_sum += excl
+            flat_row_count += 1
+        finite_rows.append((disp, calls, excl, incl, group))
+
+    ref_total = max(app_incl, max_incl) if has_app_row else max_incl
+    neg_tolerance = max(
+        _PAPI_MULTIPLEX_NEG_FLOOR,
+        _PAPI_MULTIPLEX_NEG_REL * max(ref_total, 0.0),
+    )
+
+    huge_samples = []
+    neg_incl_samples = []
+    neg_excl_samples = []
+    app_incl_err = None
+    tolerated_neg_count = 0
+    worst_tolerated = None  # (val, label)
+
+    if multiplexed and has_app_row:
+        if app_incl < -_PAPI_MULTIPLEX_NEG_FLOOR:
+            app_incl_err = (
+                f"negative '.TAU application' inclusive total ({app_incl:.4g}, "
+                f"exceeding multiplex floor -{_PAPI_MULTIPLEX_NEG_FLOOR:.0f})"
+            )
+        elif app_incl < 0.0:
+            if max_incl > 0.0:
+                # Short multiplexed DERIVED_SUB runs (e.g. PAPI_L2_DCM on Intel)
+                # can dip slightly negative at top level even while active.
+                tolerated_neg_count += 1
+                worst_tolerated = (app_incl, f".TAU application Incl={app_incl:.3g}")
+            else:
+                app_incl_err = (
+                    f"negative '.TAU application' inclusive total ({app_incl:.4g}) "
+                    f"with no positive routine counts"
+                )
+        elif is_main_thread and app_incl == 0.0 and max_incl <= 0.0:
+            app_incl_err = (
+                f"zero '.TAU application' inclusive total on main thread ({app_incl:.4g})"
+            )
+
+    for disp, _calls, excl, incl, _group in finite_rows:
+        if abs(excl) >= _PAPI_MAX_SANE_VALUE or abs(incl) >= _PAPI_MAX_SANE_VALUE:
+            if len(huge_samples) < 3:
+                huge_samples.append(f"{disp} (Excl={excl:.3e}, Incl={incl:.3e})")
+        if not multiplexed:
+            if incl < 0.0:
+                if len(neg_incl_samples) < 3:
+                    neg_incl_samples.append(f"{disp} (Incl={incl:.3g})")
+            if excl < 0.0:
+                if len(neg_excl_samples) < 3:
+                    neg_excl_samples.append(f"{disp} (Excl={excl:.3g}, Incl={incl:.3g})")
+        else:
+            if incl < 0.0 and disp != ".TAU application":
+                if abs(incl) > neg_tolerance:
+                    if len(neg_incl_samples) < 3:
+                        neg_incl_samples.append(f"{disp} (Incl={incl:.3g})")
+                else:
+                    tolerated_neg_count += 1
+                    if worst_tolerated is None or incl < worst_tolerated[0]:
+                        worst_tolerated = (incl, f"{disp} Incl={incl:.3g}")
+            if excl < 0.0:
+                if abs(excl) > neg_tolerance:
+                    if len(neg_excl_samples) < 3:
+                        neg_excl_samples.append(f"{disp} (Excl={excl:.3g}, Incl={incl:.3g})")
+                else:
+                    tolerated_neg_count += 1
+                    if worst_tolerated is None or excl < worst_tolerated[0]:
+                        worst_tolerated = (excl, f"{disp} Excl={excl:.3g}")
+
+    if non_finite_samples:
+        error(
+            f"PAPI sanity check failed ({testName}): non-finite counter values in "
+            f"{html.escape(source_label)} for '{html.escape(metric)}': "
+            f"{html.escape('; '.join(non_finite_samples))}"
+        )
+        had_error = True
+    if huge_samples:
+        error(
+            f"PAPI sanity check failed ({testName}): implausibly large (>= {_PAPI_MAX_SANE_VALUE:.0e}, "
+            f"possible counter wraparound/corruption) values in "
+            f"{html.escape(source_label)} for '{html.escape(metric)}': "
+            f"{html.escape('; '.join(huge_samples))}"
+        )
+        had_error = True
+    if app_incl_err:
+        error(
+            f"PAPI sanity check failed ({testName}): {app_incl_err} in "
+            f"{html.escape(source_label)} for '{html.escape(metric)}'"
+        )
+        had_error = True
+    if neg_incl_samples:
+        qual = (
+            f"exceeding multiplex tolerance {neg_tolerance:.3g}"
+            if multiplexed
+            else "in non-multiplexed run"
+        )
+        error(
+            f"PAPI sanity check failed ({testName}): negative inclusive counter "
+            f"values ({qual}) in {html.escape(source_label)} for '{html.escape(metric)}': "
+            f"{html.escape('; '.join(neg_incl_samples))}"
+        )
+        had_error = True
+    if neg_excl_samples:
+        qual = (
+            f"exceeding multiplex tolerance {neg_tolerance:.3g}"
+            if multiplexed
+            else "in non-multiplexed run"
+        )
+        error(
+            f"PAPI sanity check failed ({testName}): negative exclusive counter "
+            f"values ({qual}) in {html.escape(source_label)} for '{html.escape(metric)}': "
+            f"{html.escape('; '.join(neg_excl_samples))}"
+        )
+        had_error = True
+    if total_calls <= 0:
+        error(
+            f"PAPI sanity check failed ({testName}): zero function calls recorded in "
+            f"{html.escape(source_label)} for '{html.escape(metric)}'"
+        )
+        had_error = True
+
+    # Conservation invariant: without clamping, sum of flat exclusive counts
+    # on a thread equals '.TAU application' inclusive within FP/formatting rounding.
+    if (
+        check_excl_sum
+        and has_app_row
+        and app_incl != 0.0
+        and flat_row_count > 0
+        and not non_finite_samples
+        and not huge_samples
+    ):
+        diff = abs(flat_excl_sum - app_incl)
+        sum_tol = max(1.0, 1e-4 * abs(app_incl))
+        if diff > sum_tol:
+            error(
+                f"PAPI sanity check failed ({testName}): exclusive-sum conservation "
+                f"mismatch in {html.escape(source_label)} for '{html.escape(metric)}': "
+                f"sum(flat Excl)={flat_excl_sum:.6g} vs '.TAU application' Incl={app_incl:.6g} "
+                f"(diff={diff:.3g}, tol={sum_tol:.3g})"
+            )
+            had_error = True
+
+    if tolerated_neg_count > 0 and not had_error:
+        output(
+            f"PAPI multiplex jitter tolerated ({html.escape(metric)}, {html.escape(source_label)}): "
+            f"{tolerated_neg_count} small negative value(s) within tolerance {neg_tolerance:.3g} "
+            f"(worst: {html.escape(worst_tolerated[1])}, app Incl={ref_total:.4g})"
+        )
+
+    return had_error, max_incl, top_func
+
+
+def _profile_rank_from_path(pf):
+    """Extract the MPI node/rank integer from .../profile.<node>.<ctx>.<thr>."""
+    parts = os.path.basename(pf).split(".")
+    try:
+        return int(parts[1])
+    except (IndexError, ValueError):
+        return 0
+
+
+def _profile_thread_from_path(pf):
+    """Extract the thread integer from .../profile.<node>.<ctx>.<thr>."""
+    parts = os.path.basename(pf).split(".")
+    try:
+        return int(parts[3])
+    except (IndexError, ValueError):
+        return 0
+
+
+def _find_papi_profile_files(metric):
+    """Locate profile.*.*.* files corresponding to a given PAPI metric."""
+    candidates = [
+        f"MULTI__{metric}",
+        f"MULTI__{metric.replace(':', '_')}",
+    ]
+    for d in candidates:
+        if os.path.isdir(d):
+            pfiles = sorted(glob.glob(os.path.join(d, "profile.*.*.*")))
+            if pfiles:
+                return pfiles
+
+    # Fallback: scan any MULTI_* directory whose profile header names this metric.
+    metric_upper = metric.upper()
+    for d in sorted(glob.glob("MULTI_*")):
+        if not os.path.isdir(d):
+            continue
+        pfiles = sorted(glob.glob(os.path.join(d, "profile.*.*.*")))
+        if not pfiles:
+            continue
+        try:
+            hdr, _ = _parse_tau_profile_rows(pfiles[0])
+        except Exception:
+            hdr = None
+        if hdr and metric_upper in hdr.upper():
+            return pfiles
+
+    # Fallback for single-metric runs where profiles live directly in cwd.
+    root_pfiles = sorted(glob.glob("profile.*.*.*"))
+    if root_pfiles:
+        try:
+            hdr, _ = _parse_tau_profile_rows(root_pfiles[0])
+        except Exception:
+            hdr = None
+        if hdr and metric_upper in hdr.upper():
+            return root_pfiles
+
+    return []
+
+
+def _check_papi_neg_warnings(negProfileWarnings, multiplexed, num_procs, testName):
+    """Validate TAU's stderr negative-profile-value warning count for a PAPI run."""
+    if negProfileWarnings is None:
+        return
+    warn_count = negProfileWarnings.get("count", 0)
+    warn_samples = negProfileWarnings.get("samples", [])
+    sample_str = "; ".join(warn_samples[:3])
+
+    if not multiplexed:
+        if warn_count > 0:
+            error(
+                f"PAPI sanity check failed ({testName}): TAU emitted {warn_count} "
+                f"negative-profile-value warning(s) without multiplexing"
+                + (f": {html.escape(sample_str)}" if sample_str else "")
+            )
+    else:
+        max_allowed = max(num_procs, 1)
+        if warn_count > max_allowed:
+            error(
+                f"PAPI sanity check failed ({testName}): TAU emitted excessive "
+                f"negative-profile-value warnings under multiplexing "
+                f"({warn_count} > {max_allowed} process(es); expected at most 1 per process)"
+                + (f": {html.escape(sample_str)}" if sample_str else "")
+            )
+        elif warn_count > 0:
+            output(
+                f"PAPI multiplex warning count OK ({testName}): "
+                f"{warn_count} negative-profile-value warning(s) across {max_allowed} process(es)"
+            )
+
+
+def _check_papi_merged_xml(
+    papi_metrics,
+    testName,
+    xml_path="tauprofile.xml",
+    multiplexed=False,
+    check_excl_sum=True,
+    negProfileWarnings=None,
+):
+    """Validate PAPI metrics inside a merged TAU XML profile (tauprofile.xml)."""
+    if not os.path.isfile(xml_path):
+        error(
+            f"PAPI sanity check failed ({testName}): merged profile '{xml_path}' "
+            f"not found (expected metrics: {', '.join(papi_metrics)})"
+        )
+        _check_papi_neg_warnings(negProfileWarnings, multiplexed, 1, testName)
+        return
+
+    try:
+        with open(xml_path, "r", encoding="utf-8", errors="replace") as fh:
+            content = fh.read()
+    except OSError as exc:
+        error(f"PAPI sanity check failed ({testName}): could not read {xml_path}: {exc}")
+        _check_papi_neg_warnings(negProfileWarnings, multiplexed, 1, testName)
+        return
+
+    # Map metric_name -> metric_id from <metric id="N"><name>...</name>
+    metric_ids = {}
+    for mid, mname in re.findall(
+        r'<metric\s+id="(\d+)"[^>]*>\s*<name>(.*?)</name>', content, flags=re.DOTALL
+    ):
+        metric_ids[html.unescape(mname.strip())] = mid.strip()
+
+    # Map event_id -> (event_name, event_group) for diagnostics and flat-row filtering
+    event_names = {}
+    event_groups = {}
+    for eid, ev_body in re.findall(
+        r'<event\s+id="(\d+)"[^>]*>(.*?)</event>', content, flags=re.DOTALL
+    ):
+        eid_s = eid.strip()
+        nm = re.search(r'<name>(.*?)</name>', ev_body, flags=re.DOTALL)
+        if nm:
+            event_names[eid_s] = html.unescape(nm.group(1).strip())
+        gm = re.search(r'<group>(.*?)</group>', ev_body, flags=re.DOTALL)
+        if gm:
+            event_groups[eid_s] = html.unescape(gm.group(1).strip())
+
+    # Extract all per-thread <profile thread="...">...<interval_data metrics="...">...</interval_data>
+    profile_blocks = re.findall(
+        r'<profile\s+thread="([^"]+)"[^>]*>.*?'
+        r'<interval_data\s+metrics="([^"]+)"[^>]*>(.*?)</interval_data>',
+        content,
+        flags=re.DOTALL,
+    )
+
+    all_observed_ranks = set()
+
+    for metric in papi_metrics:
+        mid = metric_ids.get(metric)
+        if mid is None:
+            # Case-insensitive fallback
+            for k, v in metric_ids.items():
+                if k.upper() == metric.upper():
+                    mid = v
+                    break
+        if mid is None:
+            error(
+                f"PAPI sanity check failed ({testName}): metric '{html.escape(metric)}' "
+                f"not defined in {xml_path} (found metrics: "
+                f"{html.escape(', '.join(sorted(metric_ids.keys())) or 'none')})"
+            )
+            continue
+
+        if not profile_blocks:
+            error(
+                f"PAPI sanity check failed ({testName}): no <interval_data> blocks "
+                f"found in {xml_path} for metric '{html.escape(metric)}'"
+            )
+            continue
+
+        rank_max_incl = {}
+        overall_max_incl = 0.0
+        overall_top_func = ""
+        had_error = False
+        blocks_checked = 0
+
+        for thread_id, metrics_attr, body in profile_blocks:
+            m_list = metrics_attr.split()
+            if mid not in m_list:
+                continue
+            pos = m_list.index(mid)
+            blocks_checked += 1
+            rows = []
+            for line in body.splitlines():
+                toks = line.split()
+                if len(toks) < 5 + 2 * pos:
+                    continue
+                eid = toks[0]
+                fname = event_names.get(eid, f"event_{eid}")
+                fgroup = event_groups.get(eid, "")
+                try:
+                    calls = float(toks[1])
+                    subrs = float(toks[2])
+                    excl = float(toks[3 + 2 * pos])
+                    incl = float(toks[4 + 2 * pos])
+                except ValueError:
+                    error(
+                        f"PAPI sanity check failed ({testName}): unparseable counter row "
+                        f"in {xml_path} thread {html.escape(thread_id)} for '{html.escape(metric)}'"
+                    )
+                    had_error = True
+                    continue
+                rows.append((fname, calls, subrs, excl, incl, fgroup))
+
+            tid_parts = thread_id.split(".")
+            try:
+                rank = int(tid_parts[0])
+            except (IndexError, ValueError):
+                rank = 0
+            try:
+                thr = int(tid_parts[2])
+            except (IndexError, ValueError):
+                thr = 0
+            all_observed_ranks.add(rank)
+
+            err_flag, max_incl, top_func = _validate_papi_rows(
+                metric,
+                f"{xml_path}[thread={thread_id}]",
+                rows,
+                testName,
+                multiplexed=multiplexed,
+                is_main_thread=(thr == 0),
+                check_excl_sum=check_excl_sum,
+            )
+            had_error = had_error or err_flag
+            if rank not in rank_max_incl or max_incl > rank_max_incl[rank]:
+                rank_max_incl[rank] = max_incl
+            if max_incl > overall_max_incl:
+                overall_max_incl = max_incl
+                overall_top_func = top_func
+
+        if blocks_checked == 0:
+            error(
+                f"PAPI sanity check failed ({testName}): metric '{html.escape(metric)}' "
+                f"(id={mid}) had no interval data blocks in {xml_path}"
+            )
+            continue
+
+        if overall_max_incl <= 0.0:
+            error(
+                f"PAPI sanity check failed ({testName}): metric '{html.escape(metric)}' "
+                f"produced all-zero counter values in {xml_path} "
+                f"(check perf_event_paranoid / counter availability)"
+            )
+        else:
+            zero_ranks = sorted(r for r, v in rank_max_incl.items() if v <= 0.0)
+            if zero_ranks:
+                error(
+                    f"PAPI sanity check failed ({testName}): metric '{html.escape(metric)}' "
+                    f"produced all-zero counter values on rank(s) {zero_ranks} in {xml_path}"
+                )
+            elif not had_error:
+                output(
+                    f"PAPI profile sanity OK ({html.escape(metric)}, merged XML): "
+                    f"{blocks_checked} thread(s), {len(rank_max_incl)} rank(s), "
+                    f"max Incl={overall_max_incl:.4g} in {html.escape(overall_top_func)}"
+                )
+
+    _check_papi_neg_warnings(
+        negProfileWarnings, multiplexed, max(len(all_observed_ranks), 1), testName
+    )
+
+
+def checkPapiProfiles(config, resolvedEnv, useXml, testName, negProfileWarnings=None):
+    """Verify that requested PAPI metrics produced cogent, non-zero profile data.
+
+    Catches silent PAPI failures that leave TAU exiting 0 (e.g., perf_event_paranoid
+    denying access and producing all-zero MULTI__PAPI_* profiles, missing PAPI
+    metric directories, NaN/Inf values, non-monotonic negative values in
+    non-multiplexed runs, excessive/top-level negatives under multiplexing,
+    exclusive-sum conservation violations, or counter wraparound >= 1e15).
+    """
+    papi_metrics = _extract_papi_metrics(config, resolvedEnv)
+    if not papi_metrics:
+        return
+
+    multiplexed = _is_papi_multiplexing_enabled(resolvedEnv)
+    check_excl_sum = not _is_tau_compensate_enabled(resolvedEnv)
+
+    if useXml:
+        _check_papi_merged_xml(
+            papi_metrics,
+            testName,
+            multiplexed=multiplexed,
+            check_excl_sum=check_excl_sum,
+            negProfileWarnings=negProfileWarnings,
+        )
+        return
+
+    time_ranks = set()
+    if os.path.isdir("MULTI__TIME"):
+        for tf in glob.glob(os.path.join("MULTI__TIME", "profile.*.*.*")):
+            time_ranks.add(_profile_rank_from_path(tf))
+    all_observed_ranks = set(time_ranks)
+
+    for metric in papi_metrics:
+        pfiles = _find_papi_profile_files(metric)
+        if not pfiles:
+            error(
+                f"PAPI sanity check failed ({testName}): no profile files found for "
+                f"requested PAPI metric '{html.escape(metric)}'"
+            )
+            continue
+
+        rank_max_incl = {}
+        overall_max_incl = 0.0
+        overall_top_func = ""
+        had_error = False
+
+        for pf in pfiles:
+            try:
+                hdr_metric, rows = _parse_tau_profile_rows(pf)
+            except Exception as exc:
+                error(
+                    f"PAPI sanity check failed ({testName}): could not parse "
+                    f"{html.escape(pf)}: {html.escape(str(exc))}"
+                )
+                had_error = True
+                continue
+
+            if hdr_metric and metric.upper() not in hdr_metric.upper():
+                error(
+                    f"PAPI sanity check failed ({testName}): header metric "
+                    f"'{html.escape(hdr_metric)}' in {html.escape(pf)} does not match "
+                    f"expected '{html.escape(metric)}'"
+                )
+                had_error = True
+
+            rank = _profile_rank_from_path(pf)
+            thr = _profile_thread_from_path(pf)
+            all_observed_ranks.add(rank)
+
+            err_flag, max_incl, top_func = _validate_papi_rows(
+                metric,
+                pf,
+                rows,
+                testName,
+                multiplexed=multiplexed,
+                is_main_thread=(thr == 0),
+                check_excl_sum=check_excl_sum,
+            )
+            had_error = had_error or err_flag
+
+            if rank not in rank_max_incl or max_incl > rank_max_incl[rank]:
+                rank_max_incl[rank] = max_incl
+            if max_incl > overall_max_incl:
+                overall_max_incl = max_incl
+                overall_top_func = top_func
+
+        if time_ranks:
+            missing_ranks = sorted(time_ranks - set(rank_max_incl.keys()))
+            if missing_ranks:
+                error(
+                    f"PAPI sanity check failed ({testName}): metric '{html.escape(metric)}' "
+                    f"is missing profile(s) for rank(s) {missing_ranks} present in MULTI__TIME"
+                )
+                had_error = True
+
+        if overall_max_incl <= 0.0:
+            error(
+                f"PAPI sanity check failed ({testName}): metric '{html.escape(metric)}' "
+                f"produced all-zero counter values across {len(pfiles)} profile(s) "
+                f"(check perf_event_paranoid / counter availability)"
+            )
+        else:
+            zero_ranks = sorted(r for r, v in rank_max_incl.items() if v <= 0.0)
+            if zero_ranks:
+                error(
+                    f"PAPI sanity check failed ({testName}): metric '{html.escape(metric)}' "
+                    f"produced all-zero counter values on rank(s) {zero_ranks}"
+                )
+            elif not had_error:
+                output(
+                    f"PAPI profile sanity OK ({html.escape(metric)}): "
+                    f"{len(pfiles)} profile(s), {len(rank_max_incl)} rank(s), "
+                    f"max Incl={overall_max_incl:.4g} in {html.escape(overall_top_func)}"
+                )
+
+    _check_papi_neg_warnings(
+        negProfileWarnings, multiplexed, max(len(all_observed_ranks), 1), testName
+    )
+
+
+def CheckOutput(
+    config,
+    hasTrace,
+    hasProfile,
+    useXml,
+    testName,
+    testType,
+    resolvedEnv=None,
+    negProfileWarnings=None,
+):
     res = 0
     errors_before = errorsFound
     print("<details><summary><b>Checking Output</b></summary>")
@@ -1355,6 +2175,13 @@ def CheckOutput(config, hasTrace, hasProfile, useXml, testName, testType):
             error("Negative node index detected in profile output!")
         if(useXml):
             system("paraprof --dump tauprofile.xml")
+        checkPapiProfiles(
+            config,
+            resolvedEnv,
+            useXml,
+            testName,
+            negProfileWarnings=negProfileWarnings,
+        )
         #res = res+checkParaProfDump(config, testName, testType) #TODO: Get access to remote taudb database
         if _PROFILE_CHECKS:
             checkProfileInvariants(testName)
@@ -2423,11 +3250,20 @@ def RunAllTests(config, buildApps):
                                 FullClean()
                                 #runs=10
                                 test_start_time = datetime.datetime.now().timestamp()
+                                negProfileWarnings = {
+                                    "marker": _TAU_NEG_PROFILE_WARNING_MARKER,
+                                    "count": 0,
+                                    "samples": [],
+                                }
                                 for x in range(1):
                                     if(tauTest.useMPI):
-                                        runres = executeMpi(command, config)
+                                        runres = executeMpi(
+                                            command, config,
+                                            warningCapture=negProfileWarnings)
                                     else:
-                                        runres = executeSequential(command, config)
+                                        runres = executeSequential(
+                                            command, config,
+                                            warningCapture=negProfileWarnings)
                                     if (runres != 0):
                                         break
                                 if(runres == 0): # and tauBuild != ScorepConf):
@@ -2436,7 +3272,9 @@ def RunAllTests(config, buildApps):
                                     if TAU_PROFILE_FORMAT in resolvedEnv and resolvedEnv[TAU_PROFILE_FORMAT] == "merged":
                                         useXml = True
                                     CheckOutput(
-                                        config, hasTrace, hasProf, useXml, testName, testType)
+                                        config, hasTrace, hasProf, useXml, testName, testType,
+                                        resolvedEnv=resolvedEnv,
+                                        negProfileWarnings=negProfileWarnings)
                                     # Track for cross-builder comparison after all builders run.
                                     if _PROFILE_CHECKS:
                                         _bp_key = (tauBuild.execArgs, tauTest.buildDir,

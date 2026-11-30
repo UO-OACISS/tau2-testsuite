@@ -64,6 +64,8 @@ class TauEnv:
         self.requiresMPI = False
         # Set requiresPAPI=True on environments that require a PAPI-enabled build (e.g. papiEnv).
         self.requiresPAPI = False
+        # Optional explicit TAU_METRICS override (e.g. for PAPI multiplexing tests).
+        self.metricsOverride = ""
 
     def isCompatibleWith(self, test, config):
         """Return False if this environment should be skipped for the given test and config."""
@@ -81,8 +83,10 @@ class TauEnv:
         in the returned dict rather than in the driver loop.
         """
         env = dict(self.environment)
-        # Metrics: GPU+CUDA builds use cuda-specific metrics; all others use standard metrics.
-        if tauExec.gpu and config.cuda != "":
+        # Metrics: explicit override first, then GPU+CUDA builds, then standard metrics.
+        if self.metricsOverride:
+            env["TAU_METRICS"] = self.metricsOverride
+        elif tauExec.gpu and config.cuda != "":
             env["TAU_METRICS"] = "TIME:" + config.cudametrics
         else:
             env["TAU_METRICS"] = "TIME:" + config.metrics
@@ -128,6 +132,17 @@ compEnv.environment["TAU_COMPENSATE"] = "1"
 papiEnv = TauEnv("papiEnv")
 papiEnv.requiresPAPI = True
 papiEnv.environment["TAU_METRICS"] = "time:PAPI_L1_DCM"
+
+# Exercises TAU_PAPI_MULTIPLEXING with 7 universal PAPI counters (exceeding native
+# hardware register limits on AMD Zen 3/4 and Intel Westmere/Skylake CPUs).
+papiMultiplexEnv = TauEnv("papiMultiplexEnv")
+papiMultiplexEnv.requiresPAPI = True
+papiMultiplexEnv.environment["TAU_PAPI_MULTIPLEXING"] = "1"
+papiMultiplexEnv.environment["TAU_TRACE"] = "0"
+papiMultiplexEnv.metricsOverride = (
+    "TIME:PAPI_L1_DCM:PAPI_L2_DCM:PAPI_L2_DCR:"
+    "PAPI_TOT_INS:PAPI_TOT_CYC:PAPI_BR_INS:PAPI_BR_MSP"
+)
 
 otf2Env = TauEnv("otf2Env")
 otf2Env.environment["TAU_TRACE_FORMAT"] = "OTF2"
@@ -277,6 +292,7 @@ pthreadTestCpp = TestApp("threads_clean", "./hello", tauExample=True)
 pthreadTestCpp.useTauComp = True
 minimalHello = TestApp("instrument_clean", "./simple", tauExample=True)
 minimalHello.useTauComp = True
+minimalHello.tauEnv = list(minimalHello.tauEnv) + [papiMultiplexEnv]
 
 matmultF90 = TestApp("mm", "./matmult")
 matmultF90.useMPI = True
@@ -349,6 +365,7 @@ NPBBT = TestApp("NPB3.4-MPI", "./bin/bt.W.x", tauExample=True)
 NPBBT.useMPI = True
 NPBBT.useTauComp = True
 NPBBT.buildCommand = "make clean; make bt NPROCS=4 CLASS=W"
+NPBBT.tauEnv = list(NPBBT.tauEnv) + [papiMultiplexEnv]
 # TESTING NPB ALONE
 # NPBBT.tauBuilders.remove(DefaultTauBuild)
 # NPBBT.tauExec.remove(noExec)
