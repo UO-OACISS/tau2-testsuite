@@ -197,6 +197,301 @@ def _proc_state(pid):
     except Exception:
         return None
 
+
+def _proc_comm(pid):
+    try:
+        with open(f"/proc/{pid}/comm") as f:
+            return f.read().strip()
+    except Exception:
+        return ""
+
+
+# Wrapper/launcher process names that must be left alive during Stage 1 of a
+# timeout so that stdout/stderr forwarding stays open while TAU's in-process
+# SIGQUIT backtrace handler resolves symbols and flushes stderr.
+_LAUNCHER_COMMS = frozenset({
+    "bash", "sh", "dash", "zsh", "time", "timeout", "env",
+    "mpirun", "mpiexec", "mpiexec.hydra", "orterun", "prterun",
+    "prted", "orted", "hydra_pmi_proxy", "pmi_proxy", "mpirun_rsh",
+    "aprun", "jsrun", "srun", "tau_exec",
+})
+
+# Grace windows (seconds) during staged timeout teardown.
+# Stage 1 lets TAU's tauBacktraceHandler resolve BFD symbols, echo the stack
+# trace to stderr, and complete its built-in 5s exit delay.
+_TIMEOUT_STAGE1_GRACE = 20
+_TIMEOUT_STAGE2_GRACE = 5
+
+
+def _select_app_pids(descendant_pids, root_pid=None):
+    """Return leaf-first live application PIDs, excluding launchers/wrappers.
+
+    Note: bash may exec-optimize a single sequential command so that root_pid
+    itself is the application process; filtering by _LAUNCHER_COMMS handles
+    both the wrapper-shell and direct-exec cases cleanly.
+    """
+    app_pids = []
+    for pid in reversed(descendant_pids):
+        state = _proc_state(pid)
+        if state in (None, "Z"):
+            continue
+        if _proc_comm(pid) in _LAUNCHER_COMMS:
+            continue
+        app_pids.append(pid)
+    return app_pids
+
+
+def _prepare_srun_command(command):
+    """Tag leading srun invocations with a unique --job-name for timeout inspection.
+
+    Returns (exec_command, slurm_job_name).  Leaves non-srun commands unchanged.
+    """
+    if not re.match(r'^\s*srun\b', command):
+        return command, None
+    # Check if --job-name / -J is already present before the command payload.
+    m_existing = re.search(r'(?:^|\s)(?:--job-name=|-J\s*)(\S+)', command)
+    if m_existing:
+        return command, m_existing.group(1)
+    job_name = f"tau_{os.getpid()}_{int(time.time() * 1000) % 1000000}"
+    tagged = re.sub(
+        r'^(\s*srun\b)',
+        lambda m: f"{m.group(1)} --job-name={job_name}",
+        command,
+        count=1,
+    )
+    return tagged, job_name
+
+
+def _run_diag_cmd(args, timeout=5):
+    """Run a bounded diagnostic command without raising. Returns (rc, output)."""
+    try:
+        res = subprocess.run(
+            args,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=timeout,
+        )
+        return res.returncode, (res.stdout or "").strip()
+    except subprocess.TimeoutExpired:
+        return 124, f"<timed out after {timeout}s>"
+    except FileNotFoundError:
+        return 127, f"<command not found: {args[0]}>"
+    except Exception as e:
+        return -1, f"<error: {e}>"
+
+
+def _query_slurm_job(job_name):
+    """Query squeue for a tagged SLURM job. Returns a status dict or None."""
+    if not job_name:
+        return None
+    rc, out = _run_diag_cmd(
+        ["squeue", "-h", f"--name={job_name}", "-o", "%i|%t|%P|%M|%N|%R"],
+        timeout=5,
+    )
+    if rc != 0 or not out:
+        return None
+    first_line = next((ln.strip() for ln in out.splitlines() if ln.strip()), "")
+    if not first_line:
+        return None
+    parts = first_line.split("|", 5)
+    if len(parts) < 6:
+        return None
+    return {
+        "job_id": parts[0].strip(),
+        "state": parts[1].strip(),
+        "partition": parts[2].strip(),
+        "elapsed": parts[3].strip(),
+        "nodes": parts[4].strip(),
+        "reason": parts[5].strip(),
+    }
+
+
+def _read_ptrace_scope():
+    """Return Linux Yama ptrace_scope ('0' if unrestricted or Yama absent)."""
+    try:
+        with open("/proc/sys/kernel/yama/ptrace_scope", "r") as f:
+            return f.read().strip()
+    except OSError:
+        return "0"
+
+
+def _try_gdb_live_backtraces(pids, max_pids=4, per_pid_timeout=10):
+    """Best-effort live gdb backtrace for surviving local app PIDs.
+
+    Only runs when kernel.yama.ptrace_scope == '0' (sibling ptrace allowed)
+    and gdb is installed; skips cleanly otherwise without EPERM noise.
+    """
+    scope = _read_ptrace_scope()
+    if scope != "0":
+        return [
+            f"Live gdb attach skipped (kernel.yama.ptrace_scope={scope} blocks sibling ptrace)."
+        ]
+    if not shutil.which("gdb"):
+        return ["Live gdb attach skipped (gdb not found in PATH)."]
+
+    lines = []
+    for pid in pids[:max_pids]:
+        state = _proc_state(pid)
+        if state in (None, "Z", "D"):
+            lines.append(f"--- live gdb pid={pid} skipped (state={state}) ---")
+            continue
+        comm = _proc_comm(pid)
+        rc, out = _run_diag_cmd(
+            [
+                "gdb", "--batch", "--quiet",
+                "-ex", "set pagination off",
+                "-ex", "thread apply all bt",
+                "-p", str(pid),
+            ],
+            timeout=per_pid_timeout,
+        )
+        lines.append(f"--- live gdb pid={pid} ({comm}, state={state}, rc={rc}) ---")
+        if out:
+            lines.append(out)
+    return lines
+
+
+def _capture_timeout_context(descendant_pids, slurm_job_name=None, command=""):
+    """Collect lightweight process, host, and SLURM diagnostics before signaling."""
+    lines = []
+    slurm_info = None
+
+    # 1. Process tree snapshot (state, CPU%, RSS, wait channel, args)
+    if descendant_pids:
+        pid_csv = ",".join(str(p) for p in descendant_pids)
+        rc, out = _run_diag_cmd(
+            [
+                "ps", "-o", "pid,ppid,stat,pcpu,pmem,rss,etime,wchan:24,args",
+                "-p", pid_csv,
+            ],
+            timeout=5,
+        )
+        lines.append("=== Process Tree Snapshot (before signaling) ===")
+        if rc == 0 and out:
+            lines.append(out)
+        else:
+            for p in descendant_pids:
+                lines.append(f"pid={p} comm={_proc_comm(p)} state={_proc_state(p)}")
+
+    # 2. Host load, memory, and top CPU consumers (spots external contention)
+    lines.append("=== Host Context ===")
+    _, up_out = _run_diag_cmd(["uptime"], timeout=5)
+    if up_out:
+        lines.append(f"uptime: {up_out}")
+    _, mem_out = _run_diag_cmd(["free", "-h"], timeout=5)
+    if mem_out:
+        lines.append(mem_out)
+    rc_top, top_out = _run_diag_cmd(
+        ["ps", "-eo", "pid,user,pcpu,pmem,stat,comm", "--sort=-pcpu"],
+        timeout=5,
+    )
+    if rc_top == 0 and top_out:
+        top_lines = top_out.splitlines()[:6]
+        lines.append("Top CPU processes:")
+        lines.extend(top_lines)
+
+    # 3. SLURM context if srun is involved
+    has_srun = bool(slurm_job_name) or any(
+        _proc_comm(p) == "srun" for p in descendant_pids
+    )
+    if has_srun:
+        lines.append("=== SLURM Status ===")
+        slurm_info = _query_slurm_job(slurm_job_name)
+        if slurm_info is not None:
+            st = slurm_info["state"]
+            jid = slurm_info["job_id"]
+            part = slurm_info["partition"]
+            nodes = slurm_info["nodes"]
+            reason = slurm_info["reason"]
+            elapsed = slurm_info["elapsed"]
+            if st == "PD":
+                lines.append(
+                    f"SLURM diagnosis: job {jid} NEVER LAUNCHED — remained PENDING "
+                    f"(state=PD) on partition '{part}' (reason: {reason})."
+                )
+                sinfo_cmd = ["sinfo", "-o", "%.12P %.6a %.10l %.5D %.8t %N"]
+                if part:
+                    sinfo_cmd[1:1] = ["-p", part]
+                _, sinfo_out = _run_diag_cmd(sinfo_cmd, timeout=5)
+                if sinfo_out:
+                    lines.append("Partition sinfo:")
+                    lines.append(sinfo_out)
+                sq_cmd = [
+                    "squeue", "-h", "-o",
+                    "%.10i %.9P %.14j %.10u %.2t %.10M %.4D %R",
+                ]
+                if part:
+                    sq_cmd[1:1] = ["-p", part]
+                _, sq_out = _run_diag_cmd(sq_cmd, timeout=5)
+                if sq_out:
+                    lines.append("Partition squeue (first 15):")
+                    lines.extend(sq_out.splitlines()[:15])
+            elif st == "R":
+                lines.append(
+                    f"SLURM diagnosis: job {jid} IS RUNNING (state=R, elapsed={elapsed}) "
+                    f"on node(s): {nodes or 'unknown'} (partition '{part}')."
+                )
+            else:
+                lines.append(
+                    f"SLURM diagnosis: job {jid} state={st} partition='{part}' "
+                    f"elapsed={elapsed} nodes={nodes} reason={reason}."
+                )
+        else:
+            user = os.environ.get("USER", "")
+            lines.append(
+                f"SLURM diagnosis: srun was active (job_name={slurm_job_name}), "
+                "but no matching entry was found in squeue."
+            )
+            if user:
+                _, sq_u = _run_diag_cmd(
+                    [
+                        "squeue", "-h", "-u", user, "-o",
+                        "%.10i %.9P %.18j %.2t %.10M %.12N %R",
+                    ],
+                    timeout=5,
+                )
+                if sq_u:
+                    lines.append(f"Current squeue for {user}:")
+                    lines.extend(sq_u.splitlines()[:15])
+
+    return lines, slurm_info
+
+
+def _wait_for_proc(proc, grace_seconds, watch_pids=None):
+    """Wait up to grace_seconds for proc to exit.
+
+    If watch_pids is provided and all watched application PIDs exit before proc
+    does, allow a short 2s drain for the launcher to flush pipes and exit.
+    Returns proc's exit code or None if still running.
+    """
+    deadline = time.time() + grace_seconds
+    drain_deadline = None
+    while time.time() < deadline:
+        step = min(0.5, max(0.05, deadline - time.time()))
+        try:
+            return proc.wait(timeout=step)
+        except subprocess.TimeoutExpired:
+            if watch_pids:
+                any_alive = any(
+                    _proc_state(p) not in (None, "Z") for p in watch_pids
+                )
+                if not any_alive:
+                    if drain_deadline is None:
+                        drain_deadline = min(deadline, time.time() + 2.0)
+                    elif time.time() >= drain_deadline:
+                        return proc.poll()
+    return proc.poll()
+
+
+def _signal_pids(pids, sig):
+    for pid in pids:
+        try:
+            os.kill(pid, sig)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+
 def system(command, timeout=720, details=True, reportError=True, reportTime=True, warningCapture=None):
     detStart = ""
     detMid = ""
@@ -209,15 +504,10 @@ def system(command, timeout=720, details=True, reportError=True, reportTime=True
         detEnd = "</details>"
     if reportTime:
         timeCmd = " time "
-        
-    # Inject TAU environmental safeguards if wrappers are present
+
+    exec_command, slurm_job_name = _prepare_srun_command(command)
     custom_env = os.environ.copy()
-    if any(wrapper in command for wrapper in ["tau_exec", "tau_python"]):
-        custom_env["TAU_TRACK_SIGNALS"] = "1"
-        custom_env["TAU_DUMP_ON_SIGNAL"] = "1"
-        custom_env["TAU_ECHO_BACKTRACE"] = "1"
-        
-    full_command = f"{spackEnv} {timeCmd} {command}"
+    full_command = f"{spackEnv} {timeCmd} {exec_command}"
     
     print(detStart + "<b>" + html.escape(os.getcwd() + "> " + command) + "</b>" + detMid + "<pre>")
     sys.stdout.flush()
@@ -287,59 +577,113 @@ def system(command, timeout=720, details=True, reportError=True, reportTime=True
         reader_thread = None
     
     timed_out = False
+    timeout_diag_lines = []
+    timeout_label = "Application/Runtime Timeout"
+    timeout_detail = ""
     try:
         retval = proc.wait(timeout=timeout if timeout > 0 else None)
         
     except subprocess.TimeoutExpired:
         timed_out = True
-        print(f"\n[TIMEOUT] Command hung after {timeout}s. Gathering descendant tree...")
-        sys.stdout.flush()
-        
-        # 1. Capture the process tree
         descendant_pids = _all_descendant_pids(proc.pid)
-        
-        # 2. CRITICAL: Reverse the list so we target leaf applications BEFORE parents/launchers
-        descendant_pids.reverse()
-        
-        print(html.escape(f"Sending SIGQUIT to leaf-first tree: {descendant_pids}"))
-        sys.stdout.flush()
-        
-        for pid in descendant_pids:
-            state = _proc_state(pid)
-            print(html.escape(f"pid={pid} state={state} before SIGQUIT"))
-            try:
-                os.kill(pid, signal.SIGQUIT)
-            except ProcessLookupError:
-                pass
+        timeout_diag_lines, slurm_info = _capture_timeout_context(
+            descendant_pids, slurm_job_name=slurm_job_name, command=command
+        )
+        timeout_diag_lines.append("=== Teardown ===")
 
-        # 3. Give processes time to complete core-dumps or TAU profile flushes
-        grace = 60
-        deadline = time.time() + grace
-        retval = None
-        while time.time() < deadline:
-            try:
-                retval = proc.wait(timeout=1)
-                break
-            except subprocess.TimeoutExpired:
-                continue
-        if retval is None:
-            print("\n--- Escalating: Hard killing remaining processes ---")
-            sys.stdout.flush()
-            
-            remaining = _all_descendant_pids(proc.pid)
-            remaining.reverse() # Keep it leaf-first even for SIGKILL
-            
-            for pid in remaining:
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-            retval = 124
+        if slurm_info is not None and slurm_info["state"] == "PD":
+            # Job never launched — sat in the SLURM queue for the full timeout.
+            jid = slurm_info["job_id"]
+            reason = slurm_info["reason"] or "Pending"
+            timeout_label = f"SLURM Queue Timeout (job {jid} pending: {reason})"
+            timeout_detail = f"in SLURM queue (job {jid} pending: {reason})"
+            rc_c, out_c = _run_diag_cmd(["scancel", jid], timeout=5)
+            timeout_diag_lines.append(
+                f"Cancelled pending SLURM job {jid} (scancel rc={rc_c}"
+                + (f": {out_c}" if out_c else "") + ")."
+            )
+            if _wait_for_proc(proc, _TIMEOUT_STAGE2_GRACE) is None:
+                rem = list(reversed(_all_descendant_pids(proc.pid)))
+                timeout_diag_lines.append(f"Escalating: SIGTERM to {rem}")
+                _signal_pids(rem, signal.SIGTERM)
+                if _wait_for_proc(proc, _TIMEOUT_STAGE2_GRACE) is None:
+                    rem = list(reversed(_all_descendant_pids(proc.pid)))
+                    timeout_diag_lines.append(f"Escalating: SIGKILL to {rem}")
+                    _signal_pids(rem, signal.SIGKILL)
+                    _wait_for_proc(proc, 5)
+
+        elif slurm_info is not None and slurm_info["state"] == "R":
+            # Running on remote compute node(s): deliver SIGQUIT via SLURM so
+            # TAU's in-process signal handler fires on the remote ranks while
+            # srun keeps stdout/stderr streaming.
+            jid = slurm_info["job_id"]
+            nodes = slurm_info["nodes"] or "unknown"
+            timeout_label = f"SLURM Execution Timeout (job {jid} running on {nodes})"
+            timeout_detail = f"while running on SLURM node(s) {nodes} (job {jid})"
+            rc_q, out_q = _run_diag_cmd(["scancel", "--signal=QUIT", jid], timeout=5)
+            timeout_diag_lines.append(
+                f"Stage 1: sent SIGQUIT to running SLURM job {jid} via "
+                f"'scancel --signal=QUIT' (rc={rc_q}"
+                + (f": {out_q}" if out_q else "") + f"); waiting up to {_TIMEOUT_STAGE1_GRACE}s "
+                "for remote TAU backtraces..."
+            )
+            if _wait_for_proc(proc, _TIMEOUT_STAGE1_GRACE) is None:
+                rc_c, out_c = _run_diag_cmd(["scancel", jid], timeout=5)
+                timeout_diag_lines.append(
+                    f"Stage 2: job {jid} still active; running 'scancel {jid}' (rc={rc_c}"
+                    + (f": {out_c}" if out_c else "") + ")."
+                )
+                if _wait_for_proc(proc, _TIMEOUT_STAGE2_GRACE) is None:
+                    rem = list(reversed(_all_descendant_pids(proc.pid)))
+                    timeout_diag_lines.append(f"Stage 3: SIGKILL to local tree {rem}")
+                    _signal_pids(rem, signal.SIGKILL)
+                    _wait_for_proc(proc, 5)
+
         else:
-            # Process exited during SIGQUIT grace period (e.g. srun revoking
-            # a queued allocation and exiting 1).  Normalise to 124 so callers
-            # and error reporting always recognise this as a timeout.
-            retval = 124
+            # Local execution (mpirun / sequential) or untrackable srun.
+            app_pids = _select_app_pids(descendant_pids, proc.pid)
+            if app_pids:
+                timeout_diag_lines.append(
+                    f"Stage 1: sending SIGQUIT to application PID(s) {app_pids} "
+                    f"(leaving launcher alive up to {_TIMEOUT_STAGE1_GRACE}s for TAU backtraces)..."
+                )
+                _signal_pids(app_pids, signal.SIGQUIT)
+                _wait_for_proc(proc, _TIMEOUT_STAGE1_GRACE, watch_pids=app_pids)
+
+                if proc.poll() is None:
+                    surviving = [
+                        p for p in app_pids if _proc_state(p) not in (None, "Z", "D")
+                    ]
+                    if surviving:
+                        timeout_diag_lines.append(
+                            f"Stage 1b: application PID(s) {surviving} survived SIGQUIT; "
+                            "attempting live gdb fallback..."
+                        )
+                        timeout_diag_lines.extend(_try_gdb_live_backtraces(surviving))
+            else:
+                timeout_diag_lines.append(
+                    "Stage 1: no non-launcher application PIDs found in local process tree."
+                )
+
+            if proc.poll() is None:
+                rem = list(reversed(_all_descendant_pids(proc.pid)))
+                timeout_diag_lines.append(
+                    f"Stage 2: sending SIGTERM to remaining process tree {rem}..."
+                )
+                _signal_pids(rem, signal.SIGTERM)
+                _wait_for_proc(proc, _TIMEOUT_STAGE2_GRACE)
+
+            if proc.poll() is None:
+                rem = list(reversed(_all_descendant_pids(proc.pid)))
+                timeout_diag_lines.append(
+                    f"Stage 3: escalating to SIGKILL for remaining process tree {rem}..."
+                )
+                _signal_pids(rem, signal.SIGKILL)
+                _wait_for_proc(proc, 5)
+
+        # Always normalize timed-out commands to 124 so callers recognise timeout
+        # even if a launcher exits 1 on SIGQUIT/scancel.
+        retval = 124
 
     if reader_thread is not None:
         reader_thread.join(timeout=5)
@@ -349,10 +693,23 @@ def system(command, timeout=720, details=True, reportError=True, reportTime=True
             pass
             
     print("</pre>" + detEnd)
+
+    if timed_out and timeout_diag_lines:
+        print(
+            "<details open><summary><b>Timeout Diagnostics: "
+            + html.escape(timeout_label)
+            + "</b></summary><pre>\n"
+            + html.escape("\n".join(timeout_diag_lines))
+            + "\n</pre></details>"
+        )
+        sys.stdout.flush()
     
     if reportError:
         if timed_out or retval == 124:
-            error(f"{command} timed out ({timeout/60:.1f} minutes)!")
+            if timeout_detail:
+                error(f"{command} timed out {timeout_detail} ({timeout/60:.1f} minutes)!")
+            else:
+                error(f"{command} timed out ({timeout/60:.1f} minutes)!")
         elif retval != 0:
             error(f"{command} failed! ({retval})")
             
@@ -2201,360 +2558,117 @@ def FullClean():
     systemq("rm -f *.vpt.gz *.trc *.edf *.dump")
     print("</details>")
 
-#def SaveCores(binName, testName):
-#    rule = re.compile(fnmatch.translate("*core*"), re.IGNORECASE)
-#    coreList = [name for name in os.listdir(".") if rule.match(name)]
-#    if len(coreList) < 1:
-#        return
-#    system('gdb --batch --quiet -ex "bt full" -ex "thread 1" -ex "bt full" -ex "quit" '+ binName+" "+coreList[0])
-#    now = datetime.datetime.now()
-#    archdirname = "C0RE-DUMP."+testName + "." + now.strftime("%F_%s")
-#    systemq("mkdir "+archdirname)
-#    for path in coreList:
-#        systemq("mv " + path + " " + archdirname)
-#    systemq("cp " + binName + " " + archdirname)
+_TAU_BT_ATTR_RE = re.compile(
+    r'<attribute>\s*<name>(SIGNAL|BACKTRACE\([^<]*)</name>\s*<value>(.*?)</value>\s*</attribute>'
+)
 
 
+def _extract_profile_backtraces(since_timestamp, max_files=4, max_frames=80):
+    """Scan freshly written TAU profile files in '.' for SIGNAL/BACKTRACE metadata.
 
-def find_apport_cores(bin_path, since_timestamp, target_dir, exe_candidates=None):
+    Acts as a portable safety net in case TAU's signal handler wrote a crash or
+    timeout profile whose echoed stderr output was truncated or lost.
+    Returns a list of formatted text lines (empty if none found).
     """
-    Scans for apport-captured crash artifacts and copies matching cores to
-    target_dir. Portable across systems: apport supports (at least) two
-    distinct capture mechanisms depending on version/configuration, and
-    this checks both rather than assuming one.
+    candidates = sorted(
+        glob.glob("profile.*")
+        + glob.glob("MULTI_*/profile.*")
+        + (["tauprofile.xml"] if os.path.isfile("tauprofile.xml") else [])
+    )
+    sections = []
+    seen_traces = set()
 
-      Mechanism A - "crash report" workflow (/var/crash/*.crash):
-        Apport writes a bundled report (metadata + gzip'd core) for
-        packaged software; unpackaged binaries are ignored unless
-        ~/.config/apport/settings has [main] unpackaged=true. Requires
-        `apport-unpack` to extract the core. PID isn't in the filename
-        (that numeric field is the UID) -- it's pulled from the
-        unpacked ProcStatus.
+    for path in candidates:
+        if len(sections) >= max_files:
+            break
+        try:
+            if not os.path.isfile(path) or os.path.getmtime(path) < since_timestamp - 2.0:
+                continue
+            with open(path, "r", errors="replace") as pf:
+                text = pf.read()
+        except OSError:
+            continue
 
-      Mechanism B - "raw coredump" workflow (/var/lib/apport/coredump/):
-        Some apport versions/configs (seen with dump mode 1) write a
-        plain ELF core directly to this directory, owned by the
-        crashing process's real UID, no unpacking required. PID is
-        the second-to-last dot-separated field in the filename.
+        matches = _TAU_BT_ATTR_RE.findall(text)
+        if not matches:
+            continue
 
-    Both are checked unconditionally; neither directory existing (or
-    being empty) is treated as a normal "not this mechanism" case, not
-    an error.
+        entries = [(name.strip(), html.unescape(val.strip())) for name, val in matches]
+        if not any(name.startswith("BACKTRACE(") for name, _ in entries):
+            continue
+
+        # Deduplicate identical backtraces replicated across MULTI_* metric dirs.
+        sig_key = tuple(entries[:max_frames])
+        if sig_key in seen_traces:
+            continue
+        seen_traces.add(sig_key)
+
+        block = [f"--- {path} ---"]
+        for name, val in entries[:max_frames]:
+            block.append(f"{name} | {val}")
+        if len(entries) > max_frames:
+            block.append(f"... ({len(entries) - max_frames} more entries omitted)")
+        sections.append("\n".join(block))
+
+    return sections
+
+
+def collectFailureDiagnostics(bin_path, test_name, start_time_epoch):
+    """Collect portable post-failure backtraces without OS-specific core collectors.
+
+    1. Recovers any BACKTRACE(...) metadata from freshly written TAU profile
+       files (works identically across distros and SLURM compute nodes).
+    2. If a plain local core file ('core' or 'core.*') happens to exist in '.',
+       runs gdb batch backtrace and archives it. Stays silent otherwise.
     """
-    if exe_candidates is None:
-        exe_candidates = [os.path.abspath(bin_path)]
+    bt_sections = _extract_profile_backtraces(start_time_epoch)
+    if bt_sections:
+        print(
+            "<details open><summary><b>TAU Profile Backtrace(s)</b></summary><pre>\n"
+            + html.escape("\n\n".join(bt_sections))
+            + "\n</pre></details>"
+        )
+        sys.stdout.flush()
 
-    encoded_candidates = []
-    for exe in exe_candidates:
-        encoded = os.path.abspath(exe).lstrip("/").replace("/", "_")
-        encoded_candidates.append(encoded)
-
-    found_cores = []
-
-    # --- Mechanism A: /var/crash/*.crash (bundled report, needs apport-unpack) ---
-    print("<details><summary><b>apport: crash-report workflow (/var/crash)</b></summary><pre>")
-    crash_dir = "/var/crash"
-    if os.path.isdir(crash_dir):
-        crash_matches = []
-        for encoded in encoded_candidates:
-            pattern = os.path.join(crash_dir, f"_{encoded}.*.crash")
-            crash_matches.extend(glob.glob(pattern))
-
-        crash_matches = sorted(set(crash_matches))
-        print(html.escape(f"checked {crash_dir}, {len(crash_matches)} candidate file(s) matched"))
-
-        for crash_file in crash_matches:
+    local_cores = []
+    try:
+        for fname in sorted(os.listdir(".")):
+            if not (fname == "core" or fname.startswith("core.")):
+                continue
+            if not os.path.isfile(fname):
+                continue
             try:
-                mtime = os.path.getmtime(crash_file)
-            except OSError:
-                continue
-            if mtime < since_timestamp:
-                continue
-
-            with tempfile.TemporaryDirectory() as tmp_unpack:
-                try:
-                    res = subprocess.run(["apport-unpack", crash_file, tmp_unpack],
-                                          capture_output=True, text=True)
-                    if res.returncode != 0:
-                        print(html.escape(
-                            f"apport-unpack failed for {crash_file}: {res.stderr.strip()}"))
-                        continue
-
-                    core_src = os.path.join(tmp_unpack, "CoreDump")
-                    if not os.path.exists(core_src):
-                        print(html.escape(f"no CoreDump component in {crash_file}"))
-                        continue
-
-                    # PID is not reliable from the filename (that field is
-                    # the UID) -- pull it from the unpacked ProcStatus.
-                    pid = None
-                    proc_status_path = os.path.join(tmp_unpack, "ProcStatus")
-                    if os.path.exists(proc_status_path):
-                        with open(proc_status_path, "r", errors="replace") as pf:
-                            m = re.search(r'^Pid:\s+(\d+)', pf.read(), re.MULTILINE)
-                            if m:
-                                pid = m.group(1)
-                    if pid is None:
-                        pid = os.path.splitext(os.path.basename(crash_file))[0]
-
-                    dest_name = f"core.apport.{pid}"
-                    shutil.copy(core_src, os.path.join(target_dir, dest_name))
-                    found_cores.append(dest_name)
-                    print(html.escape(f"recovered {os.path.basename(crash_file)} -> {dest_name}"))
-
-                except Exception as e:
-                    print(html.escape(f"exception processing {crash_file}: {e}"))
+                if os.path.getmtime(fname) < start_time_epoch - 2.0:
                     continue
-    else:
-        print(html.escape(f"{crash_dir} does not exist on this system, skipping"))
-    print("</pre></details>")
-
-    # --- Mechanism B: /var/lib/apport/coredump/ (raw core, no unpacking) ---
-    print("<details><summary><b>apport: raw-coredump workflow (/var/lib/apport/coredump)</b></summary><pre>")
-    coredump_dir = "/var/lib/apport/coredump"
-    if os.path.isdir(coredump_dir):
-        try:
-            all_files = os.listdir(coredump_dir)
-        except OSError as e:
-            print(html.escape(f"cannot list {coredump_dir}: {e}"))
-            all_files = []
-
-        print(html.escape(f"checked {coredump_dir}, {len(all_files)} file(s) present"))
-
-        for fname in all_files:
-            if not fname.startswith("core."):
-                continue
-
-            matched = False
-            for encoded in encoded_candidates:
-                if f".{encoded}." in fname or fname.startswith(f"core.{encoded}."):
-                    matched = True
-                    break
-            if not matched:
-                continue
-
-            full_path = os.path.join(coredump_dir, fname)
-            try:
-                mtime = os.path.getmtime(full_path)
             except OSError:
                 continue
-            if mtime < since_timestamp:
-                continue
+            local_cores.append(fname)
+    except OSError:
+        local_cores = []
 
-            # PID is the second-to-last dot-separated field in this format:
-            #   core.<encoded_path>.<field>.<uuid>.<pid>.<counter>
-            parts = fname.split(".")
-            pid = parts[-2] if len(parts) >= 2 else os.path.basename(fname)
+    if not local_cores:
+        return
 
-            dest_name = f"core.apport.{pid}"
-            dest_path = os.path.join(target_dir, dest_name)
-            try:
-                shutil.copy(full_path, dest_path)
-                found_cores.append(dest_name)
-                print(html.escape(f"recovered {fname} -> {dest_name}"))
-            except PermissionError as e:
-                print(html.escape(f"permission denied copying {fname}: {e}"))
-            except Exception as e:
-                print(html.escape(f"failed to copy {fname}: {e}"))
-    else:
-        print(html.escape(f"{coredump_dir} does not exist on this system, skipping"))
-    print("</pre></details>")
-
-    return found_cores
-
-def SaveCores(bin_path, test_name, start_time_epoch):
-    # Resolve executable candidates now, while still in the test run directory.
-    # Keep matching strict (full executable paths only), but include interpreter
-    # executables for script/shebang launches (e.g. python, bash wrappers).
     abs_bin_path = os.path.abspath(bin_path)
-    run_cwd = os.path.abspath(os.getcwd())
-
-    exe_candidates = []
-
-    def _add_candidate(path):
-        if not path:
-            return
-        norm = os.path.abspath(path)
-        if norm not in exe_candidates:
-            exe_candidates.append(norm)
-
-    _add_candidate(abs_bin_path)
-    if os.path.exists(abs_bin_path):
-        _add_candidate(os.path.realpath(abs_bin_path))
-
-    # If the command is looked up via PATH (e.g. "python3"), include the
-    # concrete executable used at runtime.
-    if os.path.dirname(bin_path) == "":
-        which_path = shutil.which(bin_path)
-        if which_path:
-            _add_candidate(which_path)
-            _add_candidate(os.path.realpath(which_path))
-
-    # If bin_path points to a script with a shebang, include its interpreter.
-    # Handles "#!/usr/bin/python3" and "#!/usr/bin/env python3" forms.
-    if os.path.isfile(abs_bin_path):
-        try:
-            with open(abs_bin_path, "rb") as bf:
-                first = bf.readline(4096)
-            if first.startswith(b"#!"):
-                shebang = first[2:].decode("utf-8", errors="replace").strip()
-                if shebang:
-                    parts = shebang.split()
-                    if parts:
-                        interp = parts[0]
-                        if os.path.basename(interp) == "env" and len(parts) > 1:
-                            interp = shutil.which(parts[1]) or parts[1]
-                        _add_candidate(interp)
-                        if os.path.exists(interp):
-                            _add_candidate(os.path.realpath(interp))
-        except Exception:
-            pass
     arch_dir = f"CORES.{test_name}.{int(start_time_epoch)}"
     os.makedirs(arch_dir, exist_ok=True)
+    has_gdb = bool(shutil.which("gdb"))
 
-    found_any = False
-
-    # --- PHASE 1: LOCAL SEARCH ---
-    try:
-        with open("/proc/sys/kernel/core_pattern") as f:
-            core_pattern = f.read().strip()
-    except Exception:
-        core_pattern = ""
-    print(html.escape(f"core_pattern={core_pattern!r}"))
-    uses_systemd_coredump = core_pattern.startswith('|') and 'systemd-coredump' in core_pattern
-    uses_apport = core_pattern.startswith('|') and 'apport' in core_pattern
-
-    local_cores = [f for f in os.listdir('.') if 'core' in f.lower() and os.path.isfile(f)]
-    if local_cores:
-        for c in local_cores:
-            shutil.move(c, os.path.join(arch_dir, c))
-        found_any = True
-    elif core_pattern.startswith('|'):
-        print(html.escape(
-            "core_pattern pipes to a collector (systemd-coredump/apport); "
-            "plain-file glob correctly found nothing here"))
-
-    # --- PHASE 2: SYSTEMD-COREDUMP ---
-    # Always check — MPI runs may produce multiple core dumps from different ranks.
-    # Only emit this section at all when core_pattern actually routes here.
-    if uses_systemd_coredump:
-        print("<details><summary><b>coredumpctl diagnostic</b></summary><pre>")
+    for core in local_cores:
+        core_path = os.path.join(arch_dir, core)
         try:
-            since_str = datetime.datetime.fromtimestamp(start_time_epoch).strftime("%Y-%m-%d %H:%M:%S")
-            print(html.escape(
-                f"coredumpctl: searching for exe candidates={exe_candidates} since={since_str}"))
-
-            # Do NOT filter by exe in the coredumpctl list invocation itself:
-            # its MATCH argument requires an exact fnmatch() match against the
-            # recorded COREDUMP_EXE, which can differ from our candidate paths
-            # due to symlinks, bind mounts, or autofs (e.g. /tmp/... vs the
-            # underlying /storage/... mount) — that mismatch is what caused
-            # "No coredumps found" even though a real core existed. Instead,
-            # list everything since the run started and match in Python below
-            # against each entry's real Executable/CWD via `coredumpctl info`.
-            res = subprocess.run(
-                ["coredumpctl", "--no-pager", "list", "--since", since_str],
-                capture_output=True, text=True)
-            print(html.escape(f"coredumpctl list --since {since_str} exit={res.returncode}"))
-            if res.stderr.strip():
-                print(html.escape(res.stderr.strip()))
-
-            pids = []
-            if res.returncode == 0:
-                for line in res.stdout.splitlines():
-                    parts = line.split()
-                    # Find the first purely-numeric token with enough digits to be
-                    # a PID, skipping the header and date/time tokens.  The format
-                    # is: DAY DATE TIME TZ PID UID GID SIG PRESENT EXE, but TZ can
-                    # vary so we scan rather than hard-coding column 4.
-                    for tok in parts:
-                        if tok.isdigit() and int(tok) > 1:
-                            pids.append(tok)
-                            break
-
-            # De-duplicate and keep original discovery order.
-            unique_pids = []
-            for pid in pids:
-                if pid not in unique_pids:
-                    unique_pids.append(pid)
-
-            # Match against our candidates via the recorded Executable, falling
-            # back to a "parentdir/basename" suffix comparison when the full
-            # path differs due to symlinks/bind mounts (e.g. /tmp/... vs the
-            # underlying /storage/... mount). A basename-only fallback would be
-            # too loose here: CWD isn't reported by this system's coredumpctl
-            # (older systemd), so it can't be used to disambiguate same-named
-            # binaries in different test directories the way it can elsewhere.
-            def _path_suffix(p):
-                return "/".join(os.path.normpath(p).split(os.sep)[-2:])
-            exe_suffixes = {_path_suffix(e) for e in exe_candidates}
-            pids = []
-            for pid in unique_pids:
-                keep = False
-                try:
-                    info_res = subprocess.run(
-                        ["coredumpctl", "--no-pager", "info", pid],
-                        capture_output=True, text=True)
-                    if info_res.returncode == 0:
-                        m_exe = re.search(r'^\s*Executable:\s+(.*)$', info_res.stdout, re.MULTILINE)
-                        core_exe = os.path.abspath(m_exe.group(1).strip()) if m_exe else None
-                        if core_exe and (core_exe in exe_candidates
-                                          or _path_suffix(core_exe) in exe_suffixes):
-                            keep = True
-                        elif core_exe:
-                            print(html.escape(
-                                f"coredumpctl: skipping pid={pid}, exe={core_exe} "
-                                "doesn't match any candidate"))
-                        if keep:
-                            m_cwd = re.search(r'^\s*CWD:\s+(.*)$', info_res.stdout, re.MULTILINE)
-                            if m_cwd:
-                                core_cwd = os.path.abspath(m_cwd.group(1).strip())
-                                if core_cwd != run_cwd:
-                                    keep = False
-                                    print(html.escape(
-                                        f"coredumpctl: skipping pid={pid} (exe={core_exe}) due to "
-                                        f"cwd mismatch ({core_cwd} != {run_cwd})"))
-                except Exception as ie:
-                    print(html.escape(f"coredumpctl info exception for pid={pid}: {ie}"))
-                if keep:
-                    pids.append(pid)
-
-            print(html.escape(f"coredumpctl: found PIDs: {pids}"))
-            for pid in pids:
-                out_path = os.path.join(arch_dir, f"core.systemd.{pid}")
-                dump_res = subprocess.run(
-                    ["coredumpctl", "--no-pager", "dump", pid, "--output", out_path],
-                    capture_output=True)
-                print(html.escape(f"coredumpctl dump pid={pid} exit={dump_res.returncode}"))
-                if dump_res.stderr.strip():
-                    print(html.escape(dump_res.stderr.strip()))
-                if dump_res.returncode == 0:
-                    found_any = True
-        except Exception as e:
-            print(html.escape(f"coredumpctl exception: {e}"))
-        print("</pre></details>")
-
-    # --- PHASE 3: APPORT (/var/crash) ---
-    # Only emit this section at all when core_pattern actually routes here.
-    if uses_apport:
-        print("<details><summary><b>apport diagnostic</b></summary><pre>")
-        apport_cores = find_apport_cores(bin_path, start_time_epoch, arch_dir, exe_candidates=exe_candidates)
-        print("</pre></details>")
-        if apport_cores:
-            found_any = True
-
-    # --- FINAL PROCESSING ---
-    if found_any:
-        # Run GDB on every core found, printing all thread backtraces.
-        for core in sorted(os.listdir(arch_dir)):
-            if 'core' in core.lower():
-                core_path = os.path.join(arch_dir, core)
-                system(f'gdb --batch --quiet -ex "set pagination off" '
-                       f'-ex "thread apply all bt full" '
-                       f'{abs_bin_path} {core_path}')
-    else:
-        os.rmdir(arch_dir)
-        output("No cores found in any location.", "3", "darkorange")
+            shutil.move(core, core_path)
+        except OSError:
+            continue
+        if has_gdb:
+            system(
+                f'gdb --batch --quiet -ex "set pagination off" '
+                f'-ex "thread apply all bt" '
+                f'{shlex.quote(abs_bin_path)} {shlex.quote(core_path)}',
+                timeout=60,
+                reportError=False,
+                reportTime=False,
+            )
 
 def _run_check_cmd(command, timeout=30, summary_label=None):
     """Run a shell command with active spackEnv, log it to HTML, and return
@@ -3284,9 +3398,11 @@ def RunAllTests(config, buildApps):
                                                 _profile_cache_dir(),
                                                 _safe_cache_subdir(testName))))
                                 else:
-                                    SaveCores(tauTest.binName, tauTest.buildDir + "_" +
-                                              tauTestBuild.name + "_" + tauExec.name + "_" + envSet.name,
-                                              test_start_time)
+                                    collectFailureDiagnostics(
+                                        tauTest.binName,
+                                        tauTest.buildDir + "_" + tauTestBuild.name + "_" + tauExec.name + "_" + envSet.name,
+                                        test_start_time,
+                                    )
                                 for var in resolvedTestEnv:
                                     unsetEnviron(var, config)
                                 envSet.unsetTauRunEnvironment(config, resolvedEnv)

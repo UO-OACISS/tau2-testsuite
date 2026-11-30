@@ -79,7 +79,7 @@ class Configuration:
         self.opencl=""
         self.level_zero=""
         self.spack = []
-        self.envVars = {'TAU_TRACK_SIGNALS':'1'}
+        self.envVars = {'TAU_TRACK_SIGNALS': '1', 'TAU_ECHO_BACKTRACE': '1'}
         self.url = ""
         self.remoteHome = ""  # set in scripts/local_settings.py
         self.python = "-python3 -pthread"
