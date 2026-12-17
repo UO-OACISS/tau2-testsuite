@@ -16,6 +16,7 @@ import signal
 import html
 import math
 import configs
+import overhead_tracker
 from tests import *
 from subprocess import check_output
 import subprocess
@@ -29,6 +30,8 @@ warningsFound = 0
 spackEnv=""
 TEST_ROOT=""
 TAU_ROOT=""
+_OVERHEAD_SAMPLES = {}
+_SALT_AVAILABLE = None
 
 # ---------------------------------------------------------------------------
 # Profile comparison configuration
@@ -525,6 +528,20 @@ def system(command, timeout=720, details=True, reportError=True, reportTime=True
         )
         marker = warningCapture.get("marker", "")
         max_samples = warningCapture.get("max_samples", 5)
+        expected_marker = warningCapture.get("expected_marker", "")
+        capture_prefix = warningCapture.get("capture_prefix", "")
+        need_scan = bool(marker or expected_marker or capture_prefix)
+
+        def _process_line(ln):
+            if marker and marker in ln:
+                warningCapture["count"] = warningCapture.get("count", 0) + 1
+                samples = warningCapture.setdefault("samples", [])
+                if len(samples) < max_samples:
+                    samples.append(ln.strip())
+            if expected_marker and expected_marker in ln:
+                warningCapture["expected_found"] = True
+            if capture_prefix and capture_prefix in ln:
+                warningCapture.setdefault("captured_lines", []).append(ln.strip())
 
         def _stream_and_scan(pipe):
             fd = pipe.fileno()
@@ -541,7 +558,7 @@ def system(command, timeout=720, details=True, reportError=True, reportTime=True
                     else:
                         sys.stdout.write(chunk.decode("utf-8", errors="replace"))
                         sys.stdout.flush()
-                    if marker:
+                    if need_scan:
                         buf += chunk.decode("utf-8", errors="replace")
                         lines = buf.splitlines(keepends=True)
                         if lines and not lines[-1].endswith(("\n", "\r")):
@@ -549,16 +566,9 @@ def system(command, timeout=720, details=True, reportError=True, reportTime=True
                         else:
                             buf = ""
                         for ln in lines:
-                            if marker in ln:
-                                warningCapture["count"] = warningCapture.get("count", 0) + 1
-                                samples = warningCapture.setdefault("samples", [])
-                                if len(samples) < max_samples:
-                                    samples.append(ln.strip())
-                if marker and buf and marker in buf:
-                    warningCapture["count"] = warningCapture.get("count", 0) + 1
-                    samples = warningCapture.setdefault("samples", [])
-                    if len(samples) < max_samples:
-                        samples.append(buf.strip())
+                            _process_line(ln)
+                if need_scan and buf:
+                    _process_line(buf)
             except OSError:
                 pass
 
@@ -742,29 +752,29 @@ def getEnvString(config):
         envString += '\'' + str(key) + '=' + str(value) + '\'' + ':'
     return envString
 
-def executeSequential(command, config, warningCapture=None):
+def executeSequential(command, config, warningCapture=None, timeout=180):
     envString = getEnvString(config)
     if (envString):
-        retval = system2Min(config.seqBefore + " --env " +
-                            envString + " " + command + " " + config.seqAfter,
-                            warningCapture=warningCapture)
+        retval = system(config.seqBefore + " --env " +
+                        envString + " " + command + " " + config.seqAfter,
+                        timeout=timeout, warningCapture=warningCapture)
     else:
-        retval = system2Min(config.seqBefore + " " +
-                            command + " " + config.seqAfter,
-                            warningCapture=warningCapture)
+        retval = system(config.seqBefore + " " +
+                        command + " " + config.seqAfter,
+                        timeout=timeout, warningCapture=warningCapture)
     return retval
 
-def executeMpi(command, config, warningCapture=None):
+def executeMpi(command, config, warningCapture=None, timeout=180):
     envString = getEnvString(config)
     # systemq("env")
     if (envString):
-        retval = system2Min(config.mpiBefore + " --env " +
-                            envString + " " + command + " " + config.mpiAfter,
-                            warningCapture=warningCapture)
+        retval = system(config.mpiBefore + " --env " +
+                        envString + " " + command + " " + config.mpiAfter,
+                        timeout=timeout, warningCapture=warningCapture)
     else:
-        retval = system2Min(config.mpiBefore + " " +
-                            command + " " + config.mpiAfter,
-                            warningCapture=warningCapture)
+        retval = system(config.mpiBefore + " " +
+                        command + " " + config.mpiAfter,
+                        timeout=timeout, warningCapture=warningCapture)
     return retval
 
 def chdir(directory):
@@ -873,11 +883,28 @@ def _resolve_tau_python_bindings_dir():
     return bindings_dir
 
 
+def _resolve_tau_shared_dir(tau_makefile=None):
+    """Resolve <lib>/shared<TAU_CONFIG> from the active TAU_MAKEFILE."""
+    if not tau_makefile:
+        tau_makefile = _get_tau_makefile_path()
+    if tau_makefile == "":
+        return ""
+
+    tau_config = _read_tau_makefile_value("TAU_CONFIG", tau_makefile)
+    if tau_config == "":
+        makefile_name = os.path.basename(tau_makefile)
+        if makefile_name.startswith("Makefile.tau"):
+            tau_config = makefile_name[len("Makefile.tau"):]
+
+    return os.path.join(os.path.dirname(tau_makefile), "shared" + tau_config)
+
+
 def _resolve_dynamic_test_env_value(raw_val, tau_makefile):
-    """Resolve special environment tokens used in TestApp.testEnv values.
+    """Resolve special environment tokens used in TestApp.testEnv / TauEnv values.
 
     Supported formats:
       @@TAU_MAKEFILE:BINDINGS_DIR@@ -> <lib>/bindings-$TAU_CONFIG
+      @@TAU_MAKEFILE:SHARED_DIR@@   -> <lib>/shared$TAU_CONFIG
       @@TAU_MAKEFILE:VARNAME@@      -> value of VARNAME in TAU_MAKEFILE
     """
     if raw_val.startswith(TAU_DYNAMIC_TOK_PREFIX) and raw_val.endswith(TAU_DYNAMIC_TOK_SUFFIX):
@@ -887,12 +914,45 @@ def _resolve_dynamic_test_env_value(raw_val, tau_makefile):
             return ""
         if var_name == "BINDINGS_DIR":
             return _resolve_tau_python_bindings_dir()
+        if var_name == "SHARED_DIR":
+            return _resolve_tau_shared_dir(tau_makefile)
         resolved = _read_tau_makefile_value(var_name, tau_makefile)
         if resolved == "":
             warning("TAU makefile variable not found or empty: " + var_name)
         return resolved
 
     return raw_val
+
+
+def _resolve_dynamic_env_dict(env_dict, tau_makefile):
+    """Return a copy of env_dict with any @@TAU_MAKEFILE:...@@ tokens resolved."""
+    if not env_dict or not tau_makefile:
+        return dict(env_dict) if env_dict else {}
+    out = {}
+    for var, val in env_dict.items():
+        sval = str(val)
+        if sval.startswith(TAU_DYNAMIC_TOK_PREFIX) and sval.endswith(TAU_DYNAMIC_TOK_SUFFIX):
+            rval = _resolve_dynamic_test_env_value(sval, tau_makefile)
+            if rval == "":
+                continue
+            out[var] = rval
+        else:
+            out[var] = sval
+    return out
+
+
+def _resolve_test_dir(tauTest):
+    """Return the absolute directory path for a TestApp based on its rootDir."""
+    root_dir = getattr(tauTest, "rootDir", "examples")
+    if root_dir == "examples":
+        base = os.path.join(TAU_ROOT, "examples")
+    elif root_dir == "tests/programs":
+        base = os.path.join(TAU_ROOT, "tests", "programs")
+    elif root_dir == "programs":
+        base = os.path.join(TEST_ROOT, "programs")
+    else:
+        base = os.path.join(TAU_ROOT, root_dir)
+    return os.path.join(base, tauTest.buildDir)
 
 
 def resolveTestEnvironment(tauTest):
@@ -980,23 +1040,25 @@ def batchBuildTAU(config, testmap):
             return testmap
 
     outputHeader("Building TAU")
-    baseOptions = ""
+    baseOptionsNoPdt = ""
 
+    pdtOption = ""
     if(config.pdt != ""):
         if(config.pdt == "-pdt=${TAU_ROOT}/../pdtoolkit"): 
             config.pdt="-pdt="+TAU_ROOT+"/../pdtoolkit"
-        baseOptions += " " + config.pdt + " "
+        pdtOption = " " + config.pdt + " "
     if(config.papi != ""):
-        baseOptions += " " + config.papi + " "
+        baseOptionsNoPdt += " " + config.papi + " "
     if(config.otf2 != ""):
-        baseOptions += " " + config.otf2 + " "
+        baseOptionsNoPdt += " " + config.otf2 + " "
     if(config.libunwind != ""):
-        baseOptions += " " + config.libunwind + " "
-    baseOptions += " -iowrapper"
+        baseOptionsNoPdt += " " + config.libunwind + " "
+    baseOptionsNoPdt += " -iowrapper"
     if(config.perfetto):
-        baseOptions += " -perfetto"
+        baseOptionsNoPdt += " -perfetto"
     if(config.arch != "sunx86_64" and config.name != "aix32" and config.name != "aix64" and config.downloadBFD == True):
-        baseOptions += " -bfd=download"
+        baseOptionsNoPdt += " -bfd=download"
+    baseOptions = pdtOption + baseOptionsNoPdt
 
     if(config.cleanBFD):
         config.purge()
@@ -1011,7 +1073,7 @@ def batchBuildTAU(config, testmap):
         config.prepare()
 
     for tauconf in testmap:
-        options = baseOptions
+        options = baseOptionsNoPdt if (no_pdt in tauconf.arguments) else baseOptions
         if(mpi in tauconf.arguments and config.mpi != ""):
             options += " " + config.mpi
         if(opari in tauconf.arguments):
@@ -1245,7 +1307,15 @@ def _get_tau_diff():
 
 
 def _profile_cache_dir():
-    """Return the persistent profile-baseline cache directory for this config."""
+    """Return a reboot-safe, config-isolated profile-baseline cache directory.
+
+    Stored under $HOME/TAU_REGRESSION/profile_cache-<config> so baselines survive
+    remote /tmp reboots and never collide across platforms sharing NFS.
+    """
+    cfg_tag = globals().get("selectedConfig", "") or "default"
+    home_dir = os.path.expanduser("~")
+    if home_dir and os.path.isdir(home_dir) and os.access(home_dir, os.W_OK):
+        return os.path.join(home_dir, "TAU_REGRESSION", f"profile_cache-{cfg_tag}")
     return os.path.join(TEST_ROOT, "profile_cache")
 
 
@@ -2539,9 +2609,12 @@ def CheckOutput(
             testName,
             negProfileWarnings=negProfileWarnings,
         )
+        # Always run hardware-independent structural invariant checks on flat profiles
+        # (non-negative wall-clock times, Incl >= Excl, non-negative call counts).
+        if not useXml:
+            checkProfileInvariants(testName)
         #res = res+checkParaProfDump(config, testName, testType) #TODO: Get access to remote taudb database
         if _PROFILE_CHECKS:
-            checkProfileInvariants(testName)
             compareToBaseline(testName)
             saveProfilesToCache(testName, errorsFound > errors_before)
     if(hasTrace):
@@ -2551,11 +2624,54 @@ def CheckOutput(
     if res > 0:
         warning("Output error!")
 
+def _check_ebs_samples_present(useXml, testName):
+    """Verify at least one EBS [SAMPLE] entry was recorded in output profiles.
+
+    Prevents a deadlock/EBS stress test from falsely passing if sampling was
+    silently disabled or never fired during execution.
+    """
+    candidates = []
+    if useXml and os.path.isfile("tauprofile.xml"):
+        candidates = ["tauprofile.xml"]
+    else:
+        candidates = sorted(glob.glob("profile.*.*.*"))
+        if not candidates:
+            for md in sorted(glob.glob("MULTI_*")):
+                candidates = sorted(glob.glob(os.path.join(md, "profile.*.*.*")))
+                if candidates:
+                    break
+    if not candidates:
+        error(f"EBS sample check failed ({testName}): no profile files found")
+        return
+
+    found_samples = 0
+    for pf in candidates:
+        try:
+            with open(pf, "r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if "[SAMPLE]" in line or "TAU_SAMPLE" in line:
+                        found_samples += 1
+                        if found_samples >= 5:
+                            break
+        except OSError:
+            continue
+        if found_samples >= 5:
+            break
+
+    if found_samples == 0:
+        error(
+            f"EBS sample check failed ({testName}): 0 [SAMPLE] entries found "
+            f"across {len(candidates)} profile file(s) — EBS may not have fired!"
+        )
+    else:
+        output(f"EBS sample check OK ({testName}): verified [SAMPLE] entries present.")
+
+
 def FullClean():
     print("<details><summary><b>Cleaning</b></summary>")
-    systemq("rm -rf MULTI_*")
+    systemq("rm -rf MULTI_* traces")
     systemq("rm -r *.pprof *.ppk ebstrace.* profile.*")  # ,0,True,False)
-    systemq("rm -f *.vpt.gz *.trc *.edf *.dump")
+    systemq("rm -f *.vpt.gz *.trc *.edf *.dump traces.otf2 traces.def tau.perfetto* .ebs_stress_io_*.tmp .lock_stress_io_*.tmp")
     print("</details>")
 
 _TAU_BT_ATTR_RE = re.compile(
@@ -3273,6 +3389,24 @@ def checkPythonSanity(config, buildApps):
     )
 
 
+def _is_salt_available():
+    """Return True if 'saltfm' is available on PATH (respecting spackEnv)."""
+    global _SALT_AVAILABLE
+    if _SALT_AVAILABLE is None:
+        rc, out, to = _run_check_cmd("command -v saltfm", timeout=15, summary_label="Probe saltfm")
+        _SALT_AVAILABLE = (not to and rc == 0 and bool(out.strip()))
+    return _SALT_AVAILABLE
+
+
+def _is_llvm_plugin_available(tau_stub):
+    """Return True if the active TAU stub built and installed the LLVM plugin."""
+    plug_dir = _read_tau_makefile_value("TAU_PLUGIN_DIR", tau_stub)
+    plug_name = _read_tau_makefile_value("TAU_LLVM_PLUGIN", tau_stub)
+    if not plug_dir or not plug_name:
+        return False
+    return os.path.isfile(os.path.join(plug_dir, plug_name))
+
+
 def RunAllTests(config, buildApps):
     hasProf = True
 #    if config.scorep == "" and ScorepConf in buildApps:
@@ -3294,11 +3428,18 @@ def RunAllTests(config, buildApps):
                     output("Skipping " + tauTest.buildDir +
                            " (unmet requirements: " + ", ".join(unmet) + ")")
                     continue
+                # Skip tests whose stubRequirements are empty/absent in TAU_MAKEFILE.
+                stub_reqs = getattr(tauTest, "stubRequirements", [])
+                missing_stub_vars = [
+                    v for v in stub_reqs
+                    if not _read_tau_makefile_value(v, tauBuild.stub)
+                ]
+                if missing_stub_vars:
+                    output("Skipping " + tauTest.buildDir +
+                           " (missing stub var(s): " + ", ".join(missing_stub_vars) + ")")
+                    continue
                 outputHeader("Testing " + tauTest.buildDir)
-                #testPrefix=TEST_ROOT + "/programs/"
-                #if tauTest.tauExample:
-                testPrefix=TAU_ROOT+"/examples/"
-                cdres=chdir(testPrefix + tauTest.buildDir)
+                cdres = chdir(_resolve_test_dir(tauTest))
                 if cdres != 0:
                     error("Test directory not found! Aborting!")
                     continue
@@ -3308,6 +3449,12 @@ def RunAllTests(config, buildApps):
                 for tauTestBuild in tauTest.tauBuilders:
                     if tauTest.useTauComp == False and tauTestBuild is not DefaultTauBuild:
                         output("Build doesn't recognize TAU_OPTIONS. Skipping")
+                        continue
+                    if getattr(tauTestBuild, "requiresSalt", False) and not _is_salt_available():
+                        output("Skipping " + tauTestBuild.name + " (saltfm not found in PATH)")
+                        continue
+                    if getattr(tauTestBuild, "requiresLLVMPlugin", False) and not _is_llvm_plugin_available(tauBuild.stub):
+                        output("Skipping " + tauTestBuild.name + " (TAU LLVM plugin not built for stub)")
                         continue
 
                     output("Building " + tauTest.buildDir + " with: " +
@@ -3332,6 +3479,9 @@ def RunAllTests(config, buildApps):
                                 continue
                             if (not config.useEBS) and tauExec.useEBS:
                                 continue
+                            if getattr(tauExec, "requiresCudaPcSampling", False) and not getattr(config, "cuda_pc_sampling", False):
+                                output("Skipping " + tauExec.name + " (cuda_pc_sampling not enabled on config)")
+                                continue
                             if(config.gomp and openmp in tauBuild.arguments):
                                 tauExec.gomp = True
                             else:
@@ -3345,8 +3495,23 @@ def RunAllTests(config, buildApps):
                             for envSet in tauTest.tauEnv:
                                 if not envSet.isCompatibleWith(tauTest, config):
                                     continue
+                                if getattr(envSet, "noExecOnly", False) and tauExec.useTauExec:
+                                    continue
+                                if getattr(envSet, "ebsOnly", False) and not tauExec.useEBS:
+                                    continue
+                                if getattr(envSet, "memOnly", False) and not tauExec.useMemory:
+                                    continue
+                                req_plugin = getattr(envSet, "requiredPluginFile", "")
+                                if req_plugin:
+                                    sdir = _resolve_tau_shared_dir(tauBuild.stub)
+                                    if not (sdir and os.path.isfile(os.path.join(sdir, req_plugin))):
+                                        output("Skipping " + envSet.name +
+                                               " (plugin not built: " + req_plugin + ")")
+                                        continue
 
-                                resolvedEnv = envSet.resolveFor(config, tauExec)
+                                resolvedEnv = _resolve_dynamic_env_dict(
+                                    envSet.resolveFor(config, tauExec), tauBuild.stub
+                                )
                                 hasTrace = resolvedEnv.get("TAU_TRACE", "1") != "0"
 
                                 runres = 0
@@ -3364,23 +3529,42 @@ def RunAllTests(config, buildApps):
                                 FullClean()
                                 #runs=10
                                 test_start_time = datetime.datetime.now().timestamp()
+                                expected_stdout = getattr(tauTest, "expectedStdout", "")
                                 negProfileWarnings = {
                                     "marker": _TAU_NEG_PROFILE_WARNING_MARKER,
                                     "count": 0,
                                     "samples": [],
+                                    "expected_marker": expected_stdout,
+                                    "expected_found": False,
+                                    "capture_prefix": "TAU_OVERHEAD_SAMPLE=",
+                                    "captured_lines": [],
                                 }
+                                extra_args = getattr(envSet, "extraArgs", "")
+                                run_command = f"{command} {extra_args}".strip() if extra_args else command
+                                run_timeout = getattr(tauTest, "timeout", 180)
                                 for x in range(1):
                                     if(tauTest.useMPI):
                                         runres = executeMpi(
-                                            command, config,
-                                            warningCapture=negProfileWarnings)
+                                            run_command, config,
+                                            warningCapture=negProfileWarnings,
+                                            timeout=run_timeout)
                                     else:
                                         runres = executeSequential(
-                                            command, config,
-                                            warningCapture=negProfileWarnings)
+                                            run_command, config,
+                                            warningCapture=negProfileWarnings,
+                                            timeout=run_timeout)
                                     if (runres != 0):
                                         break
                                 if(runres == 0): # and tauBuild != ScorepConf):
+                                    for cap_ln in negProfileWarnings.get("captured_lines", []):
+                                        parsed_oh = overhead_tracker.parse_sample_line(cap_ln)
+                                        if parsed_oh is not None:
+                                            _OVERHEAD_SAMPLES[parsed_oh["mode"]] = parsed_oh
+                                    if expected_stdout and not negProfileWarnings.get("expected_found"):
+                                        error(
+                                            f"Expected stdout sentinel '{html.escape(expected_stdout)}' "
+                                            f"not seen for {testName}!"
+                                        )
                                     output("Examining Output")
                                     useXml = False
                                     if TAU_PROFILE_FORMAT in resolvedEnv and resolvedEnv[TAU_PROFILE_FORMAT] == "merged":
@@ -3389,6 +3573,8 @@ def RunAllTests(config, buildApps):
                                         config, hasTrace, hasProf, useXml, testName, testType,
                                         resolvedEnv=resolvedEnv,
                                         negProfileWarnings=negProfileWarnings)
+                                    if getattr(tauTest, "requireSamples", False) and tauExec.useEBS:
+                                        _check_ebs_samples_present(useXml, testName)
                                     # Track for cross-builder comparison after all builders run.
                                     if _PROFILE_CHECKS:
                                         _bp_key = (tauBuild.execArgs, tauTest.buildDir,
@@ -3607,6 +3793,8 @@ function toggleAll(open) {
         level_zero=config.level_zero,
         minimal=config.minimal,
         python=config.python,
+        mpi_opt=config.mpi,
+        test_no_pdt=getattr(config, "test_no_pdt", False),
     )
 
     buildApps = filter_buildapps(buildApps, _args.tests)
@@ -3624,6 +3812,15 @@ function toggleAll(open) {
         system(config.mpiStartup)
 
     RunAllTests(config, buildApps)
+
+    if _OVERHEAD_SAMPLES:
+        outputHeader("Measurement Overhead Summary")
+        oh_record = overhead_tracker.build_overhead_record(
+            config.name, config.gitHash, _OVERHEAD_SAMPLES
+        )
+        print(overhead_tracker.format_overhead_html(oh_record))
+        for oh_warn in overhead_tracker.check_immediate_invariants(_OVERHEAD_SAMPLES):
+            warning(oh_warn)
 
     if config.mpiShutdown != "":
         system(config.mpiShutdown)

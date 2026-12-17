@@ -15,3 +15,6 @@ __pycache__/
 # Downloaded test targets
 tau2/
 pdtoolkit/
+
+# Persistent controller-side overhead history (per-platform JSONL)
+overhead_history/

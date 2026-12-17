@@ -1,0 +1,155 @@
+# AGENTS.md — TAU2 Regression Test Suite
+
+This repository (`tau2-testsuite`) is an automated multi-platform build and regression test harness for [TAU](https://www.cs.uoregon.edu/research/tau) (`tau2`) and PDT (`pdtoolkit`). A controlling host syncs sources to remote HPC targets over SSH/rsync, runs a matrix of TAU configurations and example applications on each target, collects HTML logs, updates an index page, and optionally emails a pass/fail summary.
+
+---
+
+## Important Rules for AI Assistants
+
+- **Do NOT read `results/*/*.html` files directly into context.** Each platform HTML report is typically 3–5+ MB of verbose compiler and test output. Always inspect them with targeted shell commands:
+  ```bash
+  # Error counts per platform
+  grep -c "FEHLER:" results/<YYYY-MM-DD_HH-MM>/*.html
+
+  # First failure with preceding context
+  grep -n -B 15 -m 1 "FEHLER:" results/<YYYY-MM-DD_HH-MM>/<platform>.html
+
+  # Check startup / environment / sanity check section
+  head -n 160 results/<YYYY-MM-DD_HH-MM>/<platform>.html
+  ```
+- **Successful test results are moved to ~/public_html/tau_regression and put on the head of the index.html there. Results in the results directory are either from aborted runs or runs in progress.
+- **Never commit or leak `scripts/local_settings.py`.** It is gitignored and holds user/site-specific settings (active platform list, web host, email/SMTP config, remote home paths). Use `scripts/local_settings.example.py` as the reference template.
+- **Do not modify `tau2/` or `pdtoolkit/`** unless explicitly asked — they are separately cloned git repositories checked out and pulled by `runtests.py`.
+
+---
+
+## Repository Layout
+
+```text
+tau2-testsuite/
+├── AGENTS.md                        # This file
+├── scripts/
+│   ├── runtests.sh                  # Thin cron bootstrap wrapper -> exec python3 runtests.py
+│   ├── runtests.py                  # Controller: git pull, NPB setup, rsync, parallel SSH launch, overhead tracking, publish/email
+│   ├── tau_regression.py            # Remote worker: env setup, MPI/SLURM/Python sanity checks, PDT/TAU build, test matrix, output/core checks
+│   ├── configs.py                   # Target platform definitions (Configuration / ModuleConfiguration) and test_root()
+│   ├── tests.py                     # Test matrix definitions (TauBuilder, TauExec, TauEnv, TestApp, TAUConfiguration, build_app_list)
+│   ├── overhead_tracker.py          # Reboot-safe rolling overhead regression tracking (worker marker + controller JSONL median checks)
+│   ├── envmod.py                    # Python wrapper around Environment Modules / Lmod (with PrgEnv-* smart_load swap)
+│   ├── checkresults.py              # Parses dated results/*.html, updates results/index.html with flock
+│   ├── local_settings.example.py    # Template for site-specific overrides
+│   ├── local_settings.py            # (gitignored) Local overrides imported by runtests.py
+│   └── configs_archive.py           # Legacy/archived platform configs (not actively imported)
+├── programs/                        # Harness-owned C/Fortran test programs (synced to remotes with scripts/ & tau2/)
+│   ├── ebs_stress/                  # Deterministic EBS/PAPI/allocator/IO deadlock stress test (pthread, MPI, OpenMP)
+│   ├── lock_stress/                 # Non-EBS stochastic locking & tracer-flush stress test (LockDB, BFD/CompInst, -io/-memory, OMPT)
+│   ├── overhead_bench/              # Paired CLOCK_THREAD_CPUTIME_ID per-call overhead, 4T scaling, and RSS microbenchmark
+│   ├── fork_test/                   # Serial fork() + PAPI re-initialization test
+│   ├── mpi_modern/                  # MPI-3 non-blocking collectives, RMA, communicator split, MPI-4 large-count _c
+│   └── mpi_f08/                     # Fortran 2008 `use mpi_f08` profiling test
+├── overhead_history/                # (gitignored) Controller-side persistent <platform>.jsonl rolling overhead history
+├── results/
+│   ├── index.template.html          # HTML template used by checkresults.py (has <!-- ROWS --> marker)
+│   ├── index.html                   # (gitignored) Generated run summary table
+│   └── YYYY-MM-DD_HH-MM/            # (gitignored) Per-run directory of <config>.html reports
+├── tau2/                            # (gitignored) Cloned TAU2 source tree
+└── pdtoolkit/                       # (gitignored) Cloned PDT source tree
+```
+
+---
+
+## Architecture & Execution Flow
+
+1. **Bootstrap (`scripts/runtests.sh` -> `scripts/runtests.py`)**
+   - `runtests.sh` sets `USER` and `PATH` for cron runs and executes `runtests.py "$@"`.
+   - `runtests.py` imports `configs` and overrides defaults from `scripts/local_settings.py`.
+   - Ensures an SSH agent is available (`ensure_ssh_agent()` — uses live `SSH_AUTH_SOCK` interactively, or `keychain --noask --eval` under cron).
+2. **Source & Benchmark Provisioning (`runtests.py`)**
+   - `update_source()`: clones (if missing), fetches, checks out `TAU_BRANCH`, pulls, and initializes submodules for `tau2` and `pdtoolkit`. On fatal failure, writes `fatal_error.html` and aborts cleanly.
+   - `ensure_npb()`: ensures `tau2/examples/NPB3.4-MPI` exists (downloading from NASA if missing) and idempotently patches `config/make.def` to use `tau_cc.sh`/`tau_f90.sh` and `DEFAULT_FFLAGS` / `LEGACY_FFLAGS` / `EXTRA_FFLAGS`.
+3. **Staging & Remote Launch (`runtests.py`)**
+   - `local_copy()`: `rsync`s the repo root to `<remoteHome>/TAU_REGRESSION/<REPO_NAME>/` on each unique `(url, remoteHome)` pair.
+   - `launch_tests()`: runs all selected platforms in parallel via `ThreadPoolExecutor` (or sequentially with `--serial`).
+   - On each target, SSH executes `bash -l -c ...` to sync `scripts/`, `programs/`, and `tau2/` into `configs.test_root(cfg.runroot, platform)` (`<runroot>/TAU_REGRESSION/tau2-testsuite-<platform>`).
+   - **Smart PDT caching**: `pdtoolkit` is only re-synced when missing or when its git `HEAD` differs from staging; otherwise `pdtoolkit/no-build` is touched so `tau_regression.py` skips rebuilding PDT.
+   - Runs `python3 <dest>/scripts/tau_regression.py <platform> <runroot> [--tests ...]` and streams combined stdout/stderr directly into `results/<date>/<platform>.html`.
+4. **Remote Worker Execution (`scripts/tau_regression.py`)**
+   - Sets up PATH, loads environment modules (`config.prepare()` via `envmod.py`), applies `config.envVars` (`applyConfigEnvironment()`), and captures `spack load --sh --first ...` into `spackEnv`.
+   - Prints system/compiler info (`printSysInfo()`).
+   - Builds the list of `TAUConfiguration` entries (`build_app_list()`) and applies any `--tests` filter (`filter_buildapps()`).
+   - **Pre-build MPI / SLURM Sanity Check (`checkMpiSanity()` / `checkSlurmAvailability()`)**:
+     - Runs *before* deleting `<arch>/` or building PDT/TAU.
+     - Skipped if no MPI or SLURM tests are scheduled (e.g., `minimal=True` or `--tests` selecting only serial tests).
+     - Verifies the launcher executable from `mpiBefore`/`seqBefore` exists in `PATH`.
+     - If `srun` is used (with **or without** `-p <partition>`), verifies usable nodes via `sinfo` and runs an immediate allocation probe (`srun --job-name=tau_health_check --immediate=15 ... true`). On failure, prints `sinfo`/`squeue` diagnostics and aborts immediately.
+     - Compiles and launches a minimal C `MPI_Init`/`MPI_Barrier`/`MPI_Finalize` test inside `TEST_ROOT` using the platform's MPI C compiler (`cc` on Cray, `mpiicx`/`mpiicc`/`mpicc` on Intel, `mpicc` otherwise) and `config.mpiBefore`. Verifies clean exit, non-singleton communicator (catches PMI/PMIx mismatches), and expected rank count.
+   - **Build Phase (`batchBuildTAU()`)**: builds PDT (unless `no-build` exists), optionally runs `cleanBFD`, then configures and installs each TAU configuration in `buildApps` (omitting `-pdt=...` for `NoPdtConf` when `config.test_no_pdt=True`), recording `.active_stub` on each `TAUConfiguration.stub`.
+   - **Test Phase (`RunAllTests()`)**: iterates `tauBuild` -> `tauTest` (resolving `rootDir`: `examples`, `tests/programs`, or harness `programs/`, and gating on `configRequirements`/`stubRequirements`) -> `tauTestBuild` (PDT, CompInst, plus auto-gated SALT-FM `-optSaltInst` and LLVM plugin `-optLLVMPluginInst`) -> `tauExec` (`noExec`, `ioMemExec`, `ebsExec`, `ioMemEbsExec`, GPU execs including `-cupti`/`-cupti_pc`, `-rocm`/`-rocm_pc`, `-l0`) -> `tauEnv` (`defaultEnv`, `mergedEnv`, `otf2Env`, `perfettoEnv`, `smokeEnv`, `nullPluginEnv`, stress/overhead/runtime-feature envs). Exports both `TAU_MAKEFILE` and `TAU_TEST_MAKEFILE` so non-redundant `examples/validate/*` tests run natively without the `tau_validate` driver.
+     - On success: checks optional `expectedStdout` sentinel, `CheckOutput()` checks profile files (including negative node indices), PAPI sanity (`checkPapiProfiles()`), always-on structural invariants (`checkProfileInvariants()` on non-XML profiles), trace files (`checkTraces()` for default TRC/EDF, OTF2, Perfetto), optional EBS `[SAMPLE]` presence (`requireSamples=True`), and when `TAU_PROFILE_CHECKS=1` (`--profile-checks`), runs cross-run baseline diffing and cross-builder diffing via `tau2/tools/src/tau_diff.py` (with baselines cached at `$HOME/TAU_REGRESSION/profile_cache-<config>`).
+     - After all tests: if `overhead_bench` ran, emits an HTML overhead summary table, checks immediate no-history scaling/ceiling invariants, and embeds `<!-- TAU_OVERHEAD_JSON: {...} -->`.
+     - On failure/timeout: `collectFailureDiagnostics()` extracts any `BACKTRACE(...)` metadata from freshly written TAU profiles and runs `gdb --batch` on plain local `core*` files if present.
+5. **Results Aggregation & Publishing (`runtests.py` + `checkresults.py` + `overhead_tracker.py`)**
+   - `checkresults.py` scans `*.html` in the dated run directory for `"Failure: Encountered"` and closing `"</html>"` (marking truncated logs as `INCOMPLETE`), then prepends a row to `results/index.html` under an `fcntl.flock` lock.
+   - `runtests.py` scans HTML files for failure markers, extracts any `<!-- TAU_OVERHEAD_JSON: ... -->` records and evaluates them against the controller's persistent `overhead_history/<platform>.jsonl` rolling 7-run median (appending clean runs and surfacing overhead warnings in the email summary), optionally `scp`s results to `WEBHOST:WEBPATH`, emails a summary via Resend SMTP, and moves `date_dir` to `COLD_STORAGE` if configured.
+
+---
+
+## Key Conventions & Gotchas
+
+1. **HTML Output Protocol (Critical)**
+   - `tau_regression.py` writes an HTML document directly to stdout.
+   - `error(msg)` increments `errorsFound` and prints `FEHLER: ...`; `warning(msg)` increments `warningsFound` and prints `BEWARE: ...`.
+   - `end(code)` emits `Failure: Encountered N errors` (or `No Errors!`), closes `</body></html>`, and exits with `errorsFound`.
+   - **Always abort fatal errors with `error("..."); end(-1)`** so `checkresults.py` records a clean failure rather than `INCOMPLETE`. Never let uncaught exceptions terminate `tau_regression.py` mid-HTML.
+
+2. **`spackEnv` Is NOT in Python's `os.environ`**
+   - `spack load --sh --first <pkgs>` output is stored in the module global `spackEnv` and prepended to every bash command executed by `system()` and `_run_check_cmd()`.
+   - Do **not** use `shutil.which()` or bare `subprocess.run()` in `tau_regression.py` when checking for Spack-provided compilers, MPI wrappers, or launchers — run them through `bash` with `spackEnv` (e.g., `_run_check_cmd()`).
+
+3. **Shared Filesystem Requirement on SLURM Clusters**
+   - Compute nodes on multi-node SLURM systems (`gary`, `gilgamesh_nvhpc`) cannot access the login node's `/tmp`; those configs set `runroot` to a shared filesystem path (e.g., `/home/users/.../regression`).
+   - Any temporary executable run via `srun` (including the MPI sanity smoke test) must be created under `TEST_ROOT`, not `/tmp`.
+
+4. **Timeouts & Signal Propagation (`system()`)**
+   - `system()` launches commands with `start_new_session=True` (and tags leading `srun` commands with a unique `--job-name`). On timeout, it captures process/host/SLURM context (`ps`, `uptime`, `free`, `squeue`/`sinfo`), distinguishes SLURM queue timeouts (`PD`) from running execution timeouts (`R`) and local timeouts, then runs a staged teardown: sending `SIGQUIT` to application leaf PIDs only (or `scancel --signal=QUIT <jobid>` on SLURM) while leaving launchers alive so TAU's in-process signal handler (`TAU_TRACK_SIGNALS=1`, `TAU_ECHO_BACKTRACE=1` set globally in `configs.py`) can emit backtraces, with an optional live `gdb` fallback when `ptrace_scope == 0`, before escalating to `SIGTERM` and `SIGKILL` and normalizing the exit code to `124`.
+
+5. **Dynamic Environment Tokens & Applicability Gating in `tests.py`**
+   - Both `TestApp.testEnv` and `TauEnv.environment` support `@@TAU_MAKEFILE:BINDINGS_DIR@@`, `@@TAU_MAKEFILE:SHARED_DIR@@`, and `@@TAU_MAKEFILE:<VAR>@@`, resolved at test time from the active `TAU_MAKEFILE`.
+   - `TestApp.configRequirements` gates tests on `Configuration` attributes (e.g., `{"use_libpython": True}`), while `TestApp.stubRequirements` gates on non-empty variables in the active stub Makefile (e.g., `["TAU_F90"]`, `["TAU_F90", "PDTDIR"]`).
+   - `TauBuilder.requiresSalt` / `requiresLLVMPlugin`, `TauExec.requiresCudaPcSampling`, and `TauEnv` flags (`requiresMPI`, `requiresPAPI`, `requiresLibunwind`, `noExecOnly`, `ebsOnly`, `memOnly`, `requiredPluginFile`, `extraArgs`) prevent redundant runs and skip cleanly when optional dependencies are absent.
+
+6. **Fortran Legacy Flags on Non-GCC Compilers**
+   - `ensure_npb()` injects `LEGACY_FFLAGS ?= -std=legacy` into NPB's `config/make.def`. Compilers that reject `-std=legacy` (`amdflang`, Cray `ftn`) override it via `config.envVars |= {'LEGACY_FFLAGS': ''}` in `configs.py`.
+
+7. **Shared NFS & `/tmp` Reboot Persistence**
+   - Most remote hosts share `$HOME` over NFS while running tests under `/tmp/regression` (which is wiped on reboot).
+   - Persistent remote state (like `--profile-checks` cache) must be stored under `$HOME/TAU_REGRESSION/` with a config-specific suffix (`profile_cache-<config>`).
+   - Rolling overhead baselines live exclusively on the controlling host (`overhead_history/<platform>.jsonl`), avoiding both `/tmp` loss and parallel NFS write collisions.
+
+8. **PDT `cparse` Compatibility in `programs/`**
+   - Harness C tests compiled via `tau_cc.sh` (`programs/ebs_stress/`, `lock_stress/`, `overhead_bench/`, `mpi_modern/`, `fork_test/`) must stay C89-compatible (declarations before statements, no macro-generated function bodies, guard GCC `__atomic_*` builtins with `!defined(PDT_PARSER)`) so PDT's `cparse` and `tau_instrumentor` instrument them cleanly without falling back.
+
+---
+
+## Common Commands for Development & Verification
+
+```bash
+# Syntax-check all driver scripts
+python3 -m py_compile scripts/tau_regression.py scripts/runtests.py \
+  scripts/configs.py scripts/tests.py scripts/checkresults.py \
+  scripts/envmod.py scripts/overhead_tracker.py
+
+# Run a fast, targeted test on a single platform without updating git or emailing
+python3 scripts/runtests.py --configs yu --tests instrument_clean --no-update --no-email
+
+# Run concurrency stress and overhead microbenchmark tests on a single platform
+python3 scripts/runtests.py --configs yu --tests ebs_stress lock_stress overhead_bench --no-update --no-email
+
+# Run a single platform directly (when test tree is already staged)
+python3 scripts/tau_regression.py yu /tmp/regression --tests mm > /tmp/yu_test.html
+
+# Enable profile comparison / invariant checks
+python3 scripts/runtests.py --configs yu --profile-checks --no-update --no-email
+```
+
+`tau_regression.py` guards its CLI entrypoint with `if __name__ == "__main__":`, so its helper functions (`checkMpiSanity`, `checkSlurmAvailability`, `filter_buildapps`, `system`, etc.) can be imported and unit-tested directly in Python without triggering a full regression run.

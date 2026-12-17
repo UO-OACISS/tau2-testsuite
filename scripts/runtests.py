@@ -28,11 +28,13 @@ import concurrent.futures
 SCRIPT_DIR = pathlib.Path(__file__).parent.resolve()
 sys.path.insert(0, str(SCRIPT_DIR))
 import configs  # noqa: E402 (import after path manipulation)
+import overhead_tracker  # noqa: E402
 
 # ── Paths ──────────────────────────────────────────────────────────────────────
-REPO_ROOT   = SCRIPT_DIR.parent          # top-level tau2-testsuite/ directory
-REPO_NAME   = REPO_ROOT.name             # used to name the remote staging directory
-RESULTS_DIR = REPO_ROOT / "results"
+REPO_ROOT        = SCRIPT_DIR.parent          # top-level tau2-testsuite/ directory
+REPO_NAME        = REPO_ROOT.name             # used to name the remote staging directory
+RESULTS_DIR      = REPO_ROOT / "results"
+OVERHEAD_HIST_DIR = REPO_ROOT / "overhead_history"
 
 # ── Tunable defaults (override in scripts/local_settings.py) ─────────────────
 
@@ -456,11 +458,11 @@ def _build_remote_cmd(platform: str, cfg, profile_checks: bool = False,
         f"export PYTHONPATH={dest}/scripts",
         "ulimit -c unlimited || true",
         f"mkdir -p {dest}",
-        # Sync scripts / tau2 from the remote home staging area
+        # Sync scripts / programs / tau2 from the remote home staging area
         "cd $HOME/TAU_REGRESSION",
         (
             f"rsync --delete -az -q "
-            f"{REPO_NAME}/scripts {REPO_NAME}/tau2 {dest}"
+            f"{REPO_NAME}/scripts {REPO_NAME}/programs {REPO_NAME}/tau2 {dest}"
         ),
         # Smart PDT: rsync only when git HEAD differs, otherwise mark as skip-rebuild
         (
@@ -655,6 +657,7 @@ def check_and_publish(
     # Summarize each failing platform once (deduplicating exit code + HTML markers)
     platform_failures = 0
     seen_names: set[str] = set()
+    overhead_warnings: list[str] = []
     for html_file in sorted(date_dir.glob("*.html")):
         if html_file.name == "fatal_error.html":
             continue
@@ -664,6 +667,24 @@ def check_and_publish(
         if summary:
             log_error(summary)
             platform_failures += 1
+        # Evaluate reboot-safe rolling overhead history on the controlling host.
+        try:
+            html_text = html_file.read_text(encoding="utf-8", errors="replace")
+            oh_rec = overhead_tracker.extract_record_from_html(html_text)
+        except OSError:
+            oh_rec = None
+        if oh_rec is not None:
+            hist_path = OVERHEAD_HIST_DIR / f"{name}.jsonl"
+            history = overhead_tracker.load_history(hist_path)
+            oh_warns, oh_lines = overhead_tracker.evaluate_against_history(oh_rec, history)
+            for ln in oh_lines:
+                lprint(f"  [overhead] {ln}")
+            for w in oh_warns:
+                lprint(f"  WARNING [overhead]: {w}")
+                overhead_warnings.append(w)
+            # Only append to the rolling baseline when the platform passed cleanly.
+            if summary is None:
+                overhead_tracker.append_history(hist_path, oh_rec)
 
     for name, rc in sorted(rcs.items()):
         if name not in seen_names and rc != 0:
@@ -706,6 +727,10 @@ def check_and_publish(
         body_lines.extend(f"  {e}" for e in _errors)
     else:
         body_lines.append("No failures detected.")
+    if overhead_warnings:
+        body_lines.append("")
+        body_lines.append("Overhead Warnings:")
+        body_lines.extend(f"  {w}" for w in overhead_warnings)
     body = "\n".join(body_lines) + "\n"
 
     today = pathlib.Path("/tmp/today")

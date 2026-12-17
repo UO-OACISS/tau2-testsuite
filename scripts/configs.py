@@ -84,6 +84,8 @@ class Configuration:
         self.remoteHome = ""  # set in scripts/local_settings.py
         self.python = "-python3 -pthread"
         self.use_libpython = False
+        self.cuda_pc_sampling = False
+        self.test_no_pdt = False
         configurations[self.name]=self
 
     def prepare(self):
@@ -268,6 +270,7 @@ yu.makeExtra = " -j "
 yu.url = "yu"
 yu.remoteHome = "/home/wspear"
 yu.use_libpython = True
+yu.test_no_pdt = True
 
 miniyu = Configuration("miniyu", "x86_64")
 miniyu.baseConfig = ""
@@ -297,6 +300,8 @@ tmpconfig.mpi = "-mpi"
 #\ -fPIE\ -fPIC
 tmpconfig.modules=["openmpi/4.1.8_gcc13.2.0", "java"]
 tmpconfig.url = "instinct.nic.uoregon.edu"
+tmpconfig.use_libpython = True
+tmpconfig.test_no_pdt = True
 
 
 tmpconfig = instinct_rocm = ModuleConfiguration("instinct_rocm", "x86_64")
@@ -319,7 +324,7 @@ tmpconfig.baseConfig = "-c++=amdclang++ -cc=amdclang"
 tmpconfig.f90 = "-fortran=amdflang"
 tmpconfig.envVars |= {'LEGACY_FFLAGS': ''}  # amdflang rejects -std=legacy
 tmpconfig.pdt_config = " -GNU "
-#tmpconfig.papi = "-papi=/packages/papi/6.0.0.1" # /packages/papi/6.0.0.1"
+tmpconfig.papi = "-papi=/home/users/wspear/bin/ubuntu24-x86_64/papi-git"
 tmpconfig.libunwind = "-unwind=download"
 #tmpconfig.rocm = "-roctracer=/opt/rocm-5.5.0/roctracer/ -rocprofiler=/opt/rocm-5.5.0/rocprofiler/ -rocm"
 #tmpconfig.rocm = "-roctracer=/opt/rocm-7.1.1 -rocprofiler=/opt/rocm-7.1.1 -rocm" #DEPRECATED
@@ -331,6 +336,7 @@ tmpconfig.mpi = "-mpi"
 #tmpconfig.spack = ["openmpi"]
 #tmpconfig.rocm = "-roctracer=/opt/rocm-5.5.0/roctracer/ -rocprofiler=/opt/rocm-5.5.0/rocprofiler/ -rocm"
 tmpconfig.url = "omnia"
+tmpconfig.use_libpython = True
 
 tmpconfig = odyssey_rocm = ModuleConfiguration("odyssey_rocm", "craycnl")
 tmpconfig.baseConfig = "-c++=CC -cc=cc"
@@ -389,17 +395,15 @@ tmpconfig.url = "headroom.nic.uoregon.edu"
 tmpconfig = saturn = ModuleConfiguration("saturn", "x86_64")
 tmpconfig.baseConfig = ""
 tmpconfig.f90 = "-fortran=gfortran"
-tmpconfig.cuda = "-cuda=/packages/cuda/12.5.1"
-#tmpconfig.level_zero="-level_zero"
-#tmpconfig.opencl="-opencl"
-#tmpconfig.pdt_config = " -GNU "
-#tmpconfig.papi = "-papi=/packages/papi/6.0.0.1"
+tmpconfig.cuda = "-cuda=/packages/cuda/13.2.1"
+tmpconfig.papi = "-papi=/home/users/wspear/bin/rhel8-x86_64/papi-git"
 tmpconfig.libunwind = "-unwind=download"
 tmpconfig.mpiBefore = "mpirun -np 4 "
 tmpconfig.mpi = "-mpi"
-#tmpconfig.useropt = " -useropt=-g3\ -Og"
-tmpconfig.modules=[ "openmpi", "cuda/12.5" ]
+tmpconfig.modules = ["openmpi/4.1.8_gcc13.2.0", "cuda/13.2"]
 tmpconfig.url = "saturn.nic.uoregon.edu"
+tmpconfig.use_libpython = True
+tmpconfig.cuda_pc_sampling = True
 
 
 tmpconfig = hopper1 = ModuleConfiguration("hopper1", "arm64_linux")
