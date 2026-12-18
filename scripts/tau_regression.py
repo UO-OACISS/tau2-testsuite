@@ -192,13 +192,89 @@ def _all_descendant_pids(root_pid):
 
     return result
 
-def _proc_state(pid):
+def _proc_stat_info(pid):
+    """Return (state, ppid, pgrp, sid, starttime) from /proc/<pid>/stat, or None."""
     try:
-        with open(f"/proc/{pid}/stat") as f:
+        with open(f"/proc/{pid}/stat", "r") as f:
             data = f.read()
-        return data.rsplit(')', 1)[-1].split()[0]
+        fields = data.rsplit(")", 1)[1].split()
+        return (
+            fields[0],
+            int(fields[1]),
+            int(fields[2]),
+            int(fields[3]),
+            int(fields[19]),
+        )
     except Exception:
         return None
+
+
+def _proc_state(pid):
+    info = _proc_stat_info(pid)
+    return info[0] if info is not None else None
+
+
+def _session_or_group_pids(pgid):
+    """Return [(pid, starttime), ...] for live non-zombie PIDs with pgrp or sid == pgid."""
+    self_pid = os.getpid()
+    matches = []
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return matches
+
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        if pid == self_pid:
+            continue
+        info = _proc_stat_info(pid)
+        if info is None:
+            continue
+        state, _ppid, pgrp, sid, starttime = info
+        if state == "Z":
+            continue
+        if pgrp == pgid or sid == pgid:
+            matches.append((pid, starttime))
+    return matches
+
+
+def _record_pids(seen_pids, pids):
+    """Record current starttime for each live PID so later signals cannot hit reused PIDs."""
+    self_pid = os.getpid()
+    for pid in pids:
+        if pid == self_pid or pid in seen_pids:
+            continue
+        info = _proc_stat_info(pid)
+        if info is not None and info[0] != "Z":
+            seen_pids[pid] = info[4]
+
+
+def _live_tracked_pids(root_pid, pgid, seen_pids):
+    """Discover and return leaf-first live PIDs in the process tree, group, or session.
+
+    Because reparented orphans (PPID == 1) vanish from _all_descendant_pids(root_pid),
+    combining PPID traversal with session/process-group scanning and previously seen
+    (pid, starttime) pairs ensures surviving grandchildren are always found.
+    """
+    _record_pids(seen_pids, _all_descendant_pids(root_pid))
+    for pid, starttime in _session_or_group_pids(pgid):
+        if pid not in seen_pids:
+            seen_pids[pid] = starttime
+
+    self_pid = os.getpid()
+    live = []
+    for pid, expected_start in list(seen_pids.items()):
+        if pid == self_pid:
+            continue
+        info = _proc_stat_info(pid)
+        if info is None or info[0] == "Z" or info[4] != expected_start:
+            continue
+        live.append(pid)
+    # Signal newer/leaf PIDs before older/wrapper PIDs.
+    live.sort(reverse=True)
+    return live
 
 
 def _proc_comm(pid):
@@ -224,6 +300,9 @@ _LAUNCHER_COMMS = frozenset({
 # trace to stderr, and complete its built-in 5s exit delay.
 _TIMEOUT_STAGE1_GRACE = 20
 _TIMEOUT_STAGE2_GRACE = 5
+# Short grace window after a non-timeout command exits before declaring a
+# surviving process in its session/group a straggler (avoids exit-ordering races).
+_STRAGGLER_GRACE = 2.0
 
 
 def _select_app_pids(descendant_pids, root_pid=None):
@@ -495,7 +574,59 @@ def _signal_pids(pids, sig):
             pass
 
 
-def system(command, timeout=720, details=True, reportError=True, reportTime=True, warningCapture=None):
+def _signal_group_and_pids(pgid, pids, sig):
+    """Send sig to the whole process group and individually to any tracked PIDs."""
+    try:
+        os.killpg(pgid, sig)
+    except (ProcessLookupError, PermissionError):
+        pass
+    _signal_pids(pids, sig)
+
+
+def _wait_for_tree_exit(proc, grace_seconds, pgid, seen_pids):
+    """Wait up to grace_seconds for both proc and all tracked/group PIDs to exit.
+
+    Returns the list of still-live PIDs when the grace window expires (empty if clean).
+    """
+    deadline = time.time() + grace_seconds
+    while True:
+        if proc.poll() is None:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                break
+            try:
+                proc.wait(timeout=min(0.1, remaining))
+            except subprocess.TimeoutExpired:
+                pass
+        live = _live_tracked_pids(proc.pid, pgid, seen_pids)
+        if proc.poll() is not None and not live:
+            return []
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            return live
+        if proc.poll() is not None:
+            time.sleep(min(0.1, remaining))
+    return _live_tracked_pids(proc.pid, pgid, seen_pids)
+
+
+def _force_kill_remaining(proc, pgid, seen_pids, diag_lines, stage_label="Stage 3"):
+    """Unconditionally SIGKILL any surviving process in proc's tree, group, or session."""
+    surviving = _live_tracked_pids(proc.pid, pgid, seen_pids)
+    if proc.poll() is None or surviving:
+        diag_lines.append(
+            f"{stage_label}: escalating to SIGKILL for remaining process(es) "
+            f"{surviving} (pgid={pgid})..."
+        )
+        _signal_group_and_pids(pgid, surviving, signal.SIGKILL)
+        leftover = _wait_for_tree_exit(proc, 5, pgid, seen_pids)
+        if leftover:
+            diag_lines.append(
+                f"{stage_label}: WARNING — PID(s) {leftover} still present after SIGKILL "
+                "(likely uninterruptible D-state)."
+            )
+
+
+def system(command, timeout=720, details=True, reportError=True, reportTime=True, warningCapture=None, reapStragglers=True):
     detStart = ""
     detMid = ""
     detEnd = ""
@@ -585,17 +716,29 @@ def system(command, timeout=720, details=True, reportError=True, reportTime=True
             start_new_session=True 
         )
         reader_thread = None
-    
+
+    # start_new_session=True guarantees proc.pid is both the PGID and SID leader.
+    pgid = proc.pid
+    seen_pids = {}
     timed_out = False
     timeout_diag_lines = []
     timeout_label = "Application/Runtime Timeout"
     timeout_detail = ""
+    straggler_diag_lines = []
+    straggler_summary = ""
     try:
         retval = proc.wait(timeout=timeout if timeout > 0 else None)
         
     except subprocess.TimeoutExpired:
         timed_out = True
         descendant_pids = _all_descendant_pids(proc.pid)
+        _record_pids(seen_pids, descendant_pids)
+        for p, st in _session_or_group_pids(pgid):
+            if p not in seen_pids:
+                seen_pids[p] = st
+            if p not in descendant_pids:
+                descendant_pids.append(p)
+
         timeout_diag_lines, slurm_info = _capture_timeout_context(
             descendant_pids, slurm_job_name=slurm_job_name, command=command
         )
@@ -612,15 +755,14 @@ def system(command, timeout=720, details=True, reportError=True, reportTime=True
                 f"Cancelled pending SLURM job {jid} (scancel rc={rc_c}"
                 + (f": {out_c}" if out_c else "") + ")."
             )
-            if _wait_for_proc(proc, _TIMEOUT_STAGE2_GRACE) is None:
-                rem = list(reversed(_all_descendant_pids(proc.pid)))
-                timeout_diag_lines.append(f"Escalating: SIGTERM to {rem}")
-                _signal_pids(rem, signal.SIGTERM)
-                if _wait_for_proc(proc, _TIMEOUT_STAGE2_GRACE) is None:
-                    rem = list(reversed(_all_descendant_pids(proc.pid)))
-                    timeout_diag_lines.append(f"Escalating: SIGKILL to {rem}")
-                    _signal_pids(rem, signal.SIGKILL)
-                    _wait_for_proc(proc, 5)
+            rem = _wait_for_tree_exit(proc, _TIMEOUT_STAGE2_GRACE, pgid, seen_pids)
+            if proc.poll() is None or rem:
+                timeout_diag_lines.append(
+                    f"Escalating: SIGTERM to {rem} (pgid={pgid})"
+                )
+                _signal_group_and_pids(pgid, rem, signal.SIGTERM)
+                _wait_for_tree_exit(proc, _TIMEOUT_STAGE2_GRACE, pgid, seen_pids)
+            _force_kill_remaining(proc, pgid, seen_pids, timeout_diag_lines, stage_label="Escalating")
 
         elif slurm_info is not None and slurm_info["state"] == "R":
             # Running on remote compute node(s): deliver SIGQUIT via SLURM so
@@ -643,11 +785,8 @@ def system(command, timeout=720, details=True, reportError=True, reportTime=True
                     f"Stage 2: job {jid} still active; running 'scancel {jid}' (rc={rc_c}"
                     + (f": {out_c}" if out_c else "") + ")."
                 )
-                if _wait_for_proc(proc, _TIMEOUT_STAGE2_GRACE) is None:
-                    rem = list(reversed(_all_descendant_pids(proc.pid)))
-                    timeout_diag_lines.append(f"Stage 3: SIGKILL to local tree {rem}")
-                    _signal_pids(rem, signal.SIGKILL)
-                    _wait_for_proc(proc, 5)
+                _wait_for_tree_exit(proc, _TIMEOUT_STAGE2_GRACE, pgid, seen_pids)
+            _force_kill_remaining(proc, pgid, seen_pids, timeout_diag_lines, stage_label="Stage 3")
 
         else:
             # Local execution (mpirun / sequential) or untrackable srun.
@@ -660,40 +799,79 @@ def system(command, timeout=720, details=True, reportError=True, reportTime=True
                 _signal_pids(app_pids, signal.SIGQUIT)
                 _wait_for_proc(proc, _TIMEOUT_STAGE1_GRACE, watch_pids=app_pids)
 
-                if proc.poll() is None:
-                    surviving = [
-                        p for p in app_pids if _proc_state(p) not in (None, "Z", "D")
-                    ]
-                    if surviving:
-                        timeout_diag_lines.append(
-                            f"Stage 1b: application PID(s) {surviving} survived SIGQUIT; "
-                            "attempting live gdb fallback..."
-                        )
-                        timeout_diag_lines.extend(_try_gdb_live_backtraces(surviving))
+                surviving = [
+                    p for p in app_pids
+                    if _proc_state(p) not in (None, "Z", "D")
+                ]
+                if surviving:
+                    timeout_diag_lines.append(
+                        f"Stage 1b: application PID(s) {surviving} survived SIGQUIT; "
+                        "attempting live gdb fallback..."
+                    )
+                    timeout_diag_lines.extend(_try_gdb_live_backtraces(surviving))
             else:
                 timeout_diag_lines.append(
                     "Stage 1: no non-launcher application PIDs found in local process tree."
                 )
 
-            if proc.poll() is None:
-                rem = list(reversed(_all_descendant_pids(proc.pid)))
+            rem = _live_tracked_pids(proc.pid, pgid, seen_pids)
+            if proc.poll() is None or rem:
                 timeout_diag_lines.append(
-                    f"Stage 2: sending SIGTERM to remaining process tree {rem}..."
+                    f"Stage 2: sending SIGTERM to remaining process(es) {rem} (pgid={pgid})..."
                 )
-                _signal_pids(rem, signal.SIGTERM)
-                _wait_for_proc(proc, _TIMEOUT_STAGE2_GRACE)
+                _signal_group_and_pids(pgid, rem, signal.SIGTERM)
+                _wait_for_tree_exit(proc, _TIMEOUT_STAGE2_GRACE, pgid, seen_pids)
 
-            if proc.poll() is None:
-                rem = list(reversed(_all_descendant_pids(proc.pid)))
-                timeout_diag_lines.append(
-                    f"Stage 3: escalating to SIGKILL for remaining process tree {rem}..."
-                )
-                _signal_pids(rem, signal.SIGKILL)
-                _wait_for_proc(proc, 5)
+            # Unconditionally reap any surviving grandchild/group member even if
+            # the wrapper shell (proc) already exited on SIGTERM.
+            _force_kill_remaining(proc, pgid, seen_pids, timeout_diag_lines, stage_label="Stage 3")
 
         # Always normalize timed-out commands to 124 so callers recognise timeout
         # even if a launcher exits 1 on SIGQUIT/scancel.
         retval = 124
+    else:
+        # Non-timeout exit: verify no straggler child outlived the command in its
+        # session/process group.  For quiet utility calls (reportError=False),
+        # use an O(1) killpg(pgid, 0) probe before scanning /proc.
+        if reapStragglers:
+            probe_needed = True
+            if not reportError:
+                try:
+                    os.killpg(pgid, 0)
+                except ProcessLookupError:
+                    probe_needed = False
+                except PermissionError:
+                    pass
+            if probe_needed:
+                initial_stragglers = _session_or_group_pids(pgid)
+                if initial_stragglers:
+                    for p, st in initial_stragglers:
+                        seen_pids[p] = st
+                    stragglers = _wait_for_tree_exit(proc, _STRAGGLER_GRACE, pgid, seen_pids)
+                    if stragglers:
+                        straggler_summary = ", ".join(
+                            f"{p} ({_proc_comm(p) or '?'})" for p in stragglers
+                        )
+                        pid_csv = ",".join(str(p) for p in stragglers)
+                        rc_ps, ps_out = _run_diag_cmd(
+                            [
+                                "ps", "-o", "pid,ppid,pgid,sid,stat,etime,args",
+                                "-p", pid_csv,
+                            ],
+                            timeout=5,
+                        )
+                        straggler_diag_lines.append(
+                            f"Command exited (rc={retval}) but {len(stragglers)} process(es) "
+                            f"remained alive in session/group {pgid} after {_STRAGGLER_GRACE:.1f}s:"
+                        )
+                        if rc_ps == 0 and ps_out:
+                            straggler_diag_lines.append(ps_out)
+                        else:
+                            straggler_diag_lines.append(straggler_summary)
+                        _force_kill_remaining(
+                            proc, pgid, seen_pids, straggler_diag_lines,
+                            stage_label="Straggler cleanup",
+                        )
 
     if reader_thread is not None:
         reader_thread.join(timeout=5)
@@ -713,6 +891,14 @@ def system(command, timeout=720, details=True, reportError=True, reportTime=True
             + "\n</pre></details>"
         )
         sys.stdout.flush()
+
+    if straggler_diag_lines:
+        print(
+            "<details open><summary><b>Straggler Process Cleanup</b></summary><pre>\n"
+            + html.escape("\n".join(straggler_diag_lines))
+            + "\n</pre></details>"
+        )
+        sys.stdout.flush()
     
     if reportError:
         if timed_out or retval == 124:
@@ -721,7 +907,18 @@ def system(command, timeout=720, details=True, reportError=True, reportTime=True
             else:
                 error(f"{command} timed out ({timeout/60:.1f} minutes)!")
         elif retval != 0:
-            error(f"{command} failed! ({retval})")
+            if straggler_summary:
+                error(
+                    f"{command} failed! ({retval}) — also left straggler process(es) "
+                    f"alive (killed): {straggler_summary}"
+                )
+            else:
+                error(f"{command} failed! ({retval})")
+        elif straggler_summary:
+            error(
+                f"{command} exited 0 but left straggler process(es) alive "
+                f"(killed): {straggler_summary}"
+            )
             
     return retval
 
@@ -1832,11 +2029,13 @@ _TAU_NEG_PROFILE_WARNING_MARKER = "TAU: Warning: Negative profile value detected
 
 _NON_FLAT_PROFILE_GROUPS = frozenset({
     "TAU_CALLPATH",
+    "TAU_CALLSITE",
     "TAU_SAMPLE",
     "TAU_SAMPLE_CONTEXT",
     "TAU_UNWIND",
 })
 _NON_FLAT_NAME_PREFIXES = (
+    "[CALLSITE]",
     "[SAMPLE]",
     "[CONTEXT]",
     "[UNWIND]",
@@ -2667,11 +2866,346 @@ def _check_ebs_samples_present(useXml, testName):
         output(f"EBS sample check OK ({testName}): verified [SAMPLE] entries present.")
 
 
+_USEREVENT_ROW_RE = re.compile(
+    r'^"([^"]+)"\s+(\d+)\s+([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s+'
+    r'([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s+'
+    r'([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s+'
+    r'([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*$'
+)
+_FUNC_CALLS_ROW_RE = re.compile(
+    r'^"([^"]+)"\s+(\d+)\s+(\d+)\s+([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s+'
+    r'([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s+\d+(?:\s+GROUP="([^"]*)")?'
+)
+
+
+def _parse_profile_timers_and_userevents(profile_path):
+    """Parse flat function call counts and user events from a single TAU profile file."""
+    funcs = {}
+    userevents = {}
+    in_userevents = False
+    with open(profile_path, "r", encoding="utf-8", errors="replace") as fh:
+        for raw_line in fh:
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if re.match(r"^\d+\s+userevents\b", line):
+                in_userevents = True
+                continue
+            if re.match(r"^\d+\s+aggregates\b", line):
+                in_userevents = False
+                continue
+            if in_userevents:
+                m = _USEREVENT_ROW_RE.match(line)
+                if m:
+                    ename = m.group(1)
+                    num = int(m.group(2))
+                    mx = float(m.group(3))
+                    mn = float(m.group(4))
+                    mean = float(m.group(5))
+                    userevents[ename] = {
+                        "num": num,
+                        "max": mx,
+                        "min": mn,
+                        "mean": mean,
+                        "total": num * mean,
+                    }
+            else:
+                m = _FUNC_CALLS_ROW_RE.match(line)
+                if m:
+                    fname = m.group(1)
+                    calls = int(m.group(2))
+                    grp = m.group(6) or ""
+                    if " => " not in fname:
+                        funcs[fname] = (calls, grp)
+    return funcs, userevents
+
+
+def _merge_userevent_stats(ev_list):
+    """Merge a list of {num, max, min, mean, total} dicts into one aggregate dict."""
+    if not ev_list:
+        return None
+    total_num = sum(e["num"] for e in ev_list)
+    if total_num <= 0:
+        return None
+    total_val = sum(e["total"] for e in ev_list)
+    return {
+        "num": total_num,
+        "max": max(e["max"] for e in ev_list),
+        "min": min(e["min"] for e in ev_list),
+        "total": total_val,
+        "mean": total_val / total_num,
+    }
+
+
+def _check_io_mem_accuracy(mode, resolvedEnv, extra_args, useXml, testName):
+    """Verify exact I/O and memory counts/byte totals recorded by programs/io_mem_check/."""
+    if useXml:
+        return
+
+    candidates = sorted(glob.glob("profile.*.*.*"))
+    if not candidates:
+        time_dir = "MULTI__TIME"
+        if os.path.isdir(time_dir):
+            candidates = sorted(glob.glob(os.path.join(time_dir, "profile.*.*.*")))
+        if not candidates:
+            for md in sorted(glob.glob("MULTI_*")):
+                candidates = sorted(glob.glob(os.path.join(md, "profile.*.*.*")))
+                if candidates:
+                    break
+
+    if not candidates:
+        error(f"I/O & memory accuracy check failed ({testName}): no profile files found")
+        return
+
+    n_workers = 4 if mode == "pthread" else 1
+    expected_files = (
+        [f".io_mem_check_t{t}.bin" for t in range(n_workers)]
+        if mode == "pthread"
+        else [".io_mem_check_serial.bin"]
+    )
+    expect_leak = "--leak" in (extra_args or "").split()
+
+    per_thread_ue = []
+    merged_funcs = {}
+    merged_exact_ue = {}
+
+    for pf in candidates:
+        try:
+            funcs, ues = _parse_profile_timers_and_userevents(pf)
+        except OSError as exc:
+            error(f"I/O & memory accuracy check failed ({testName}): unreadable {pf}: {exc}")
+            return
+        per_thread_ue.append((pf, ues))
+        for fname, (calls, grp) in funcs.items():
+            prev_calls, prev_grp = merged_funcs.get(fname, (0, grp))
+            merged_funcs[fname] = (prev_calls + calls, prev_grp or grp)
+        for ename, stats in ues.items():
+            merged_exact_ue.setdefault(ename, []).append(stats)
+
+    failures = []
+
+    def approx_eq(actual, expected, tol=1e-2):
+        return abs(actual - expected) <= tol
+
+    # --- 1. Per-file exact POSIX I/O accounting ---
+    for fname in expected_files:
+        w_key = f"Bytes Written <file={fname}>"
+        w_ev = _merge_userevent_stats(merged_exact_ue.get(w_key, []))
+        if w_ev is None:
+            failures.append(f"missing I/O user event '{w_key}'")
+        else:
+            if (
+                w_ev["num"] != 4
+                or not approx_eq(w_ev["min"], 4096.0)
+                or not approx_eq(w_ev["max"], 8192.0)
+                or not approx_eq(w_ev["mean"], 6144.0)
+                or not approx_eq(w_ev["total"], 24576.0)
+            ):
+                failures.append(
+                    f"'{w_key}' mismatch: got n={w_ev['num']} min={w_ev['min']:.6g} "
+                    f"max={w_ev['max']:.6g} mean={w_ev['mean']:.6g} total={w_ev['total']:.6g} "
+                    f"(expected n=4 min=4096 max=8192 mean=6144 total=24576)"
+                )
+
+        r_key = f"Bytes Read <file={fname}>"
+        r_ev = _merge_userevent_stats(merged_exact_ue.get(r_key, []))
+        if r_ev is None:
+            failures.append(f"missing I/O user event '{r_key}'")
+        else:
+            if (
+                r_ev["num"] != 2
+                or not approx_eq(r_ev["min"], 6144.0)
+                or not approx_eq(r_ev["max"], 18432.0)
+                or not approx_eq(r_ev["mean"], 12288.0)
+                or not approx_eq(r_ev["total"], 24576.0)
+            ):
+                failures.append(
+                    f"'{r_key}' mismatch: got n={r_ev['num']} min={r_ev['min']:.6g} "
+                    f"max={r_ev['max']:.6g} mean={r_ev['mean']:.6g} total={r_ev['total']:.6g} "
+                    f"(expected n=2 min=6144 max=18432 mean=12288 total=24576)"
+                )
+
+        for bw_key, exp_n in (
+            (f"Write Bandwidth (MB/s) <file={fname}>", 4),
+            (f"Read Bandwidth (MB/s) <file={fname}>", 2),
+        ):
+            bw_ev = _merge_userevent_stats(merged_exact_ue.get(bw_key, []))
+            if bw_ev is None:
+                failures.append(f"missing I/O bandwidth event '{bw_key}'")
+            elif bw_ev["num"] != exp_n or bw_ev["mean"] <= 0.0:
+                failures.append(
+                    f"'{bw_key}' mismatch: got n={bw_ev['num']} mean={bw_ev['mean']:.6g} "
+                    f"(expected n={exp_n}, mean>0)"
+                )
+
+    # Global I/O totals & POSIX timer call counts
+    g_bw = _merge_userevent_stats(merged_exact_ue.get("Bytes Written", []))
+    if g_bw is None or g_bw["num"] < 4 * n_workers or g_bw["total"] < 24576.0 * n_workers - 1.0:
+        failures.append(
+            f"global 'Bytes Written' too low or missing: {g_bw} "
+            f"(expected n>={4 * n_workers}, total>={24576 * n_workers})"
+        )
+    g_br = _merge_userevent_stats(merged_exact_ue.get("Bytes Read", []))
+    if g_br is None or g_br["num"] < 2 * n_workers or g_br["total"] < 24576.0 * n_workers - 1.0:
+        failures.append(
+            f"global 'Bytes Read' too low or missing: {g_br} "
+            f"(expected n>={2 * n_workers}, total>={24576 * n_workers})"
+        )
+
+    for syscall_name, min_calls in (
+        ("open()", 2 * n_workers),
+        ("write()", 4 * n_workers),
+        ("read()", 2 * n_workers),
+        ("close()", 2 * n_workers),
+    ):
+        # Match e.g. "open()" or "open64()" recorded under TAU_IO
+        stem = syscall_name[:-2]
+        sc_calls = sum(
+            calls for fname, (calls, grp) in merged_funcs.items()
+            if (fname == syscall_name or fname.startswith(f"{stem}64(") or fname.startswith(f"{stem}("))
+            and "TAU_IO" in grp
+        )
+        if sc_calls < min_calls:
+            failures.append(
+                f"I/O timer '{syscall_name}' calls={sc_calls} < expected minimum {min_calls}"
+            )
+
+    # --- 2. Per-function exact Heap Allocate / Heap Free accounting ---
+    def sum_ctx(prefix, func_substr):
+        matches = []
+        for _pf, ues in per_thread_ue:
+            for ename, stats in ues.items():
+                if ename.startswith(prefix) and func_substr in ename:
+                    matches.append(stats)
+        return _merge_userevent_stats(matches)
+
+    fixed_mem_specs = (
+        ("test_known_malloc_free", 131072.0),
+        ("test_known_calloc_free", 131072.0),
+        ("test_known_memalign_free", 98304.0),
+    )
+    for func_name, exp_sz in fixed_mem_specs:
+        for kind in ("Heap Allocate : ", "Heap Free : "):
+            ev = sum_ctx(kind, func_name)
+            if ev is None:
+                failures.append(f"missing memory context event '{kind}...{func_name}'")
+            elif (
+                ev["num"] != n_workers
+                or not approx_eq(ev["min"], exp_sz)
+                or not approx_eq(ev["max"], exp_sz)
+                or not approx_eq(ev["total"], exp_sz * n_workers)
+            ):
+                failures.append(
+                    f"'{kind}...{func_name}' mismatch: got n={ev['num']} "
+                    f"min={ev['min']:.6g} max={ev['max']:.6g} total={ev['total']:.6g} "
+                    f"(expected n={n_workers} min={exp_sz:.0f} max={exp_sz:.0f} "
+                    f"total={exp_sz * n_workers:.0f})"
+                )
+
+    # Realloc: per-thread exact match to either in-place (2 alloc / 196608, 1 free / 196608)
+    # or moving/memdbg (2 alloc / 262144, 2 free / 262144).
+    realloc_threads_ok = 0
+    for pf, ues in per_thread_ue:
+        a_ev = _merge_userevent_stats(
+            [s for n, s in ues.items() if n.startswith("Heap Allocate : ") and "test_known_realloc_free" in n]
+        )
+        f_ev = _merge_userevent_stats(
+            [s for n, s in ues.items() if n.startswith("Heap Free : ") and "test_known_realloc_free" in n]
+        )
+        if a_ev is None and f_ev is None:
+            continue
+        if a_ev is None or f_ev is None:
+            failures.append(
+                f"test_known_realloc_free unbalanced in {pf}: alloc={a_ev} free={f_ev}"
+            )
+            continue
+        in_place_ok = (
+            a_ev["num"] == 2 and approx_eq(a_ev["total"], 196608.0)
+            and f_ev["num"] == 1 and approx_eq(f_ev["total"], 196608.0)
+        )
+        moving_ok = (
+            a_ev["num"] == 2 and approx_eq(a_ev["total"], 262144.0)
+            and f_ev["num"] == 2 and approx_eq(f_ev["total"], 262144.0)
+        )
+        if not (in_place_ok or moving_ok):
+            failures.append(
+                f"test_known_realloc_free mismatch in {pf}: "
+                f"alloc=(n={a_ev['num']}, total={a_ev['total']:.6g}) "
+                f"free=(n={f_ev['num']}, total={f_ev['total']:.6g}); "
+                f"expected (2,196608)/(1,196608) or (2,262144)/(2,262144)"
+            )
+        else:
+            realloc_threads_ok += 1
+    if realloc_threads_ok != n_workers:
+        failures.append(
+            f"test_known_realloc_free verified on {realloc_threads_ok}/{n_workers} thread(s)"
+        )
+
+    # Global Heap Allocate / Heap Free lower-bound checks
+    min_worker_bytes = 131072.0 + 131072.0 + 98304.0 + 196608.0  # 557056 B
+    g_ha = _merge_userevent_stats(merged_exact_ue.get("Heap Allocate", []))
+    min_ha_n = 5 * n_workers + (1 if expect_leak else 0)
+    min_ha_b = min_worker_bytes * n_workers + (77777.0 if expect_leak else 0.0)
+    if g_ha is None or g_ha["num"] < min_ha_n or g_ha["total"] < min_ha_b - 1.0:
+        failures.append(
+            f"global 'Heap Allocate' too low or missing: {g_ha} "
+            f"(expected n>={min_ha_n}, total>={min_ha_b:.0f})"
+        )
+    g_hf = _merge_userevent_stats(merged_exact_ue.get("Heap Free", []))
+    if g_hf is None or g_hf["num"] < 4 * n_workers or g_hf["total"] < min_worker_bytes * n_workers - 1.0:
+        failures.append(
+            f"global 'Heap Free' too low or missing: {g_hf} "
+            f"(expected n>={4 * n_workers}, total>={min_worker_bytes * n_workers:.0f})"
+        )
+
+    # --- 3. Memory error & leak detection verification ---
+    for ename in merged_exact_ue:
+        if ename.startswith("Memory Error!"):
+            failures.append(f"unexpected memory error event: '{ename}'")
+
+    for func_name in (
+        "test_known_malloc_free",
+        "test_known_calloc_free",
+        "test_known_realloc_free",
+        "test_known_memalign_free",
+    ):
+        false_leak = sum_ctx("MEMORY LEAK!", func_name)
+        if false_leak is not None:
+            failures.append(f"false-positive MEMORY LEAK! reported for freed '{func_name}': {false_leak}")
+
+    if expect_leak:
+        leak_ev = sum_ctx("MEMORY LEAK!", "test_known_intentional_leak")
+        if leak_ev is None:
+            failures.append("missing expected 'MEMORY LEAK!' event for test_known_intentional_leak (77777 B)")
+        elif (
+            leak_ev["num"] != 1
+            or not approx_eq(leak_ev["min"], 77777.0)
+            or not approx_eq(leak_ev["max"], 77777.0)
+            or not approx_eq(leak_ev["total"], 77777.0)
+        ):
+            failures.append(
+                f"intentional leak mismatch: got n={leak_ev['num']} "
+                f"min={leak_ev['min']:.6g} max={leak_ev['max']:.6g} total={leak_ev['total']:.6g} "
+                f"(expected n=1 min=77777 max=77777 total=77777)"
+            )
+
+    if failures:
+        for msg in failures:
+            error(f"I/O & memory accuracy check failed ({testName}): {msg}")
+    else:
+        leak_note = " + 77777B leak detected" if expect_leak else " + 0 false leaks"
+        output(
+            f"I/O & memory accuracy check OK ({testName}): "
+            f"{n_workers} worker(s) exact POSIX I/O (24576B W/R each) + "
+            f"malloc/calloc/realloc/memalign totals verified{leak_note}."
+        )
+
+
 def FullClean():
     print("<details><summary><b>Cleaning</b></summary>")
     systemq("rm -rf MULTI_* traces")
     systemq("rm -r *.pprof *.ppk ebstrace.* profile.*")  # ,0,True,False)
-    systemq("rm -f *.vpt.gz *.trc *.edf *.dump traces.otf2 traces.def tau.perfetto* .ebs_stress_io_*.tmp .lock_stress_io_*.tmp")
+    systemq("rm -f *.vpt.gz *.trc *.edf *.dump traces.otf2 traces.def tau.perfetto* .ebs_stress_io_*.tmp .lock_stress_io_*.tmp .io_mem_check_*.bin")
     print("</details>")
 
 _TAU_BT_ATTR_RE = re.compile(
@@ -3575,6 +4109,11 @@ def RunAllTests(config, buildApps):
                                         negProfileWarnings=negProfileWarnings)
                                     if getattr(tauTest, "requireSamples", False) and tauExec.useEBS:
                                         _check_ebs_samples_present(useXml, testName)
+                                    io_mem_mode = getattr(tauTest, "ioMemVerify", "")
+                                    if io_mem_mode and tauExec.useMemory:
+                                        _check_io_mem_accuracy(
+                                            io_mem_mode, resolvedEnv, extra_args, useXml, testName
+                                        )
                                     # Track for cross-builder comparison after all builders run.
                                     if _PROFILE_CHECKS:
                                         _bp_key = (tauBuild.execArgs, tauTest.buildDir,
@@ -3809,7 +4348,7 @@ function toggleAll(open) {
     #############
 
     if config.mpiStartup != "":
-        system(config.mpiStartup)
+        system(config.mpiStartup, reapStragglers=False)
 
     RunAllTests(config, buildApps)
 

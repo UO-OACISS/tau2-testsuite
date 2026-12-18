@@ -402,7 +402,9 @@ tmpconfig.mpiBefore = "mpirun -np 4 "
 tmpconfig.mpi = "-mpi"
 tmpconfig.modules = ["openmpi/4.1.8_gcc13.2.0", "cuda/13.2"]
 tmpconfig.url = "saturn.nic.uoregon.edu"
-tmpconfig.use_libpython = True
+# Module python/3.12.11 (auto-loaded because system python3 is 3.10) is static-only
+# (no libpython3.12.so), so use pstubs rather than linking libpython directly.
+tmpconfig.use_libpython = False
 tmpconfig.cuda_pc_sampling = True
 
 

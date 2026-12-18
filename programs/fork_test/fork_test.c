@@ -38,6 +38,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     if (pid == 0) {
+        TAU_REGISTER_FORK(1, TAU_EXCLUDE_PARENT_DATA);
         compute_work("child_work", 150000);
         _exit(0);
     }

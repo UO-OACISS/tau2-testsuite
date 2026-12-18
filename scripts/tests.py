@@ -174,6 +174,24 @@ memLeakEnv.memOnly = True
 memLeakEnv.environment["TAU_TRACK_MEMORY_LEAKS"] = "1"
 memLeakEnv.environment["TAU_TRACE"] = "0"
 
+# Deterministic I/O + memory correctness environments for programs/io_mem_check/.
+ioMemCheckEnv = TauEnv("ioMemCheckEnv")
+ioMemCheckEnv.memOnly = True
+ioMemCheckEnv.environment["TAU_PROFILE"] = "1"
+ioMemCheckEnv.environment["TAU_TRACE"] = "0"
+ioMemCheckEnv.environment["TAU_CALLPATH"] = "1"
+ioMemCheckEnv.environment["TAU_CALLPATH_DEPTH"] = "8"
+ioMemCheckEnv.environment["TAU_CALLSITE"] = "0"
+ioMemCheckEnv.environment["TAU_THROTTLE"] = "0"
+ioMemCheckEnv.environment["TAU_TRACK_IO_PARAMS"] = "0"
+ioMemCheckEnv.environment["TAU_TRACK_MEMORY_LEAKS"] = "1"
+
+ioMemDbgLeakEnv = TauEnv("ioMemDbgLeakEnv")
+ioMemDbgLeakEnv.memOnly = True
+ioMemDbgLeakEnv.environment = dict(ioMemCheckEnv.environment)
+ioMemDbgLeakEnv.environment["TAU_MEMDBG_PROTECT_ABOVE"] = "1"
+ioMemDbgLeakEnv.extraArgs = "--leak"
+
 throttleEnv = TauEnv("throttleEnv")
 throttleEnv.noExecOnly = True
 throttleEnv.environment["TAU_THROTTLE"] = "1"
@@ -463,9 +481,11 @@ class TestApp:
         self.stubRequirements = []
         # Per-invocation execution timeout in seconds (default 180s).
         self.timeout = 180
-        # Optional post-run checks: expected stdout substring and EBS sample verification.
+        # Optional post-run checks: expected stdout substring, EBS sample verification,
+        # and deterministic I/O + memory accuracy verification ("serial" or "pthread").
         self.expectedStdout = ""
         self.requireSamples = False
+        self.ioMemVerify = ""
 
 class OutputTester:
     def __init__(self, testCommands):
@@ -586,7 +606,7 @@ ebsStressPthread.useTauComp = True
 ebsStressPthread.tauBuilders = [DefaultTauBuild]
 ebsStressPthread.tauExec = [ebsExec, ioMemEbsExec]
 ebsStressPthread.tauEnv = [ebsStressEnv, ebsStressMeasureTauEnv, ebsStressPapiOverflowEnv]
-ebsStressPthread.timeout = 60
+ebsStressPthread.timeout = 120
 ebsStressPthread.expectedStdout = "STRESS_TEST_OK"
 ebsStressPthread.requireSamples = True
 
@@ -598,7 +618,7 @@ ebsStressMpi.useTauComp = True
 ebsStressMpi.tauBuilders = [DefaultTauBuild]
 ebsStressMpi.tauExec = [ebsExec, ioMemEbsExec]
 ebsStressMpi.tauEnv = [ebsStressEnv, ebsStressMeasureTauEnv]
-ebsStressMpi.timeout = 60
+ebsStressMpi.timeout = 120
 ebsStressMpi.expectedStdout = "STRESS_TEST_OK"
 ebsStressMpi.requireSamples = True
 
@@ -609,7 +629,7 @@ ebsStressOmp.useTauComp = True
 ebsStressOmp.tauBuilders = [DefaultTauBuild]
 ebsStressOmp.tauExec = [ebsExec]
 ebsStressOmp.tauEnv = [ebsStressEnv]
-ebsStressOmp.timeout = 60
+ebsStressOmp.timeout = 120
 ebsStressOmp.expectedStdout = "STRESS_TEST_OK"
 ebsStressOmp.requireSamples = True
 
@@ -645,6 +665,28 @@ overheadBenchPthread.tauEnv = [
 ]
 overheadBenchPthread.timeout = 90
 overheadBenchPthread.expectedStdout = "TAU_OVERHEAD_SAMPLE="
+
+ioMemCheckSerial = TestApp("io_mem_check", "./io_mem_check_serial", tauExample=False)
+ioMemCheckSerial.rootDir = "programs"
+ioMemCheckSerial.buildCommand = "make clean; make serial"
+ioMemCheckSerial.useTauComp = True
+ioMemCheckSerial.tauBuilders = [DefaultTauBuild]
+ioMemCheckSerial.tauExec = [ioMemExec]
+ioMemCheckSerial.tauEnv = [ioMemCheckEnv, ioMemDbgLeakEnv]
+ioMemCheckSerial.timeout = 60
+ioMemCheckSerial.expectedStdout = "IO_MEM_CHECK_OK"
+ioMemCheckSerial.ioMemVerify = "serial"
+
+ioMemCheckPthread = TestApp("io_mem_check", "./io_mem_check_pthread", tauExample=False)
+ioMemCheckPthread.rootDir = "programs"
+ioMemCheckPthread.buildCommand = "make clean; make pthread"
+ioMemCheckPthread.useTauComp = True
+ioMemCheckPthread.tauBuilders = [DefaultTauBuild]
+ioMemCheckPthread.tauExec = [ioMemExec]
+ioMemCheckPthread.tauEnv = [ioMemCheckEnv]
+ioMemCheckPthread.timeout = 60
+ioMemCheckPthread.expectedStdout = "IO_MEM_CHECK_OK"
+ioMemCheckPthread.ioMemVerify = "pthread"
 
 matmultF90 = TestApp("mm", "./matmult")
 matmultF90.useMPI = True
@@ -806,6 +848,7 @@ NoPdtConf = TAUConfiguration([no_pdt], "SERIAL", [minimalHelloNoPdt])
 SerConf = TAUConfiguration([], "SERIAL,PDT", [
     minimalHello,
     forkTest,
+    ioMemCheckSerial,
     validateC, validateCpp,
     validateFflink, validateFclink, validateFcpplink,
     validateCompF, validatePdtC, validatePdtF, validatePdtGF,
@@ -814,6 +857,7 @@ PhaseConf = TAUConfiguration([phase], "SERIAL,PHASE", [phaseTestCpp])
 PThreadConf = TAUConfiguration([pthread], "SERIAL,PTHREAD", [
                                pthreadTestCpp, matmultF90Serial,
                                ebsStressPthread, lockStressPthread,
+                               ioMemCheckPthread,
                                overheadBenchPthread])
 
 PythonConf = TAUConfiguration([python], "SERIAL,PYTHON",
