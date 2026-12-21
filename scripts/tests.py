@@ -65,8 +65,12 @@ merged = "merged"
 class TauEnv:
     def __init__(self, name):
         self.name = name
+        # Note: TAU_METRICS is intentionally omitted from the default dict so
+        # resolveFor() supplies the platform's PAPI/CUDA metrics.  Any TauEnv
+        # that explicitly sets "TAU_METRICS" in self.environment has that value
+        # honored verbatim (never silently overwritten).
         self.environment = {"TAU_TRACE": "1", "TAU_PROFILE": "1", "TAU_TRACK_MESSAGE": "1", "TAU_COMM_MATRIX": "1", "TAU_TRACK_IO_PARAMS": "1", "OMP_NUM_THREADS": "4", "SCOREP_PROFILING_FORMAT": "TAU_SNAPSHOT",
-                            "TAU_THROTTLE_PERCALL": "50", "TAU_METRICS": "TIME", "TAU_CALLPATH": "1", "TAU_EBS_PERIOD": "5000"}  # , "TAU_EBS_UNWIND":"1"}  # ,"TAU_CALLSITE":"1","TAU_VERBOSE":"1", "TAU_TRACK_HEADROOM":"1","TAU_TRACK_HEAP":"1",
+                            "TAU_THROTTLE_PERCALL": "50", "TAU_CALLPATH": "1", "TAU_EBS_PERIOD": "5000"}  # , "TAU_EBS_UNWIND":"1"}  # ,"TAU_CALLSITE":"1","TAU_VERBOSE":"1", "TAU_TRACK_HEADROOM":"1","TAU_TRACK_HEAP":"1",
         # Set requiresMPI=True on environments that only apply to MPI tests (e.g. mergedEnv).
         self.requiresMPI = False
         # Set requiresPAPI=True on environments that require a PAPI-enabled build (e.g. papiEnv).
@@ -80,7 +84,8 @@ class TauEnv:
         self.memOnly = False
         # Optional plugin .so filename that must exist in SHARED_DIR before running this env.
         self.requiredPluginFile = ""
-        # Optional explicit TAU_METRICS override (e.g. for PAPI multiplexing tests).
+        # Optional explicit TAU_METRICS override (legacy alias; prefer setting
+        # self.environment["TAU_METRICS"] directly, which resolveFor() honors).
         self.metricsOverride = ""
         # Optional extra CLI arguments appended to the test binary for this env.
         self.extraArgs = ""
@@ -101,15 +106,25 @@ class TauEnv:
         This leaves self.environment unchanged and encodes all runtime decisions
         (metrics selection, trace suppression for EBS/memory, callsite availability)
         in the returned dict rather than in the driver loop.
+
+        Any explicit TAU_METRICS set in self.environment (or self.metricsOverride)
+        is preserved verbatim.  Only when TAU_METRICS is omitted does resolveFor()
+        supply the platform's default metrics (preferring PAPI metrics when the
+        platform has PAPI configured).
         """
         env = dict(self.environment)
-        # Metrics: explicit override first, then GPU+CUDA builds, then standard metrics.
+        # Metrics: preserve explicit settings verbatim; fill platform default only when omitted.
         if self.metricsOverride:
             env["TAU_METRICS"] = self.metricsOverride
-        elif tauExec.gpu and config.cuda != "":
-            env["TAU_METRICS"] = "TIME:" + config.cudametrics
-        else:
-            env["TAU_METRICS"] = "TIME:" + config.metrics
+        elif not env.get("TAU_METRICS"):
+            if tauExec.gpu and config.cuda != "":
+                env["TAU_METRICS"] = (
+                    "TIME:" + config.cudametrics if config.cudametrics else "TIME"
+                )
+            elif config.papi != "" and config.metrics:
+                env["TAU_METRICS"] = "TIME:" + config.metrics
+            else:
+                env["TAU_METRICS"] = "TIME"
         # EBS and memory profiling are incompatible with tracing.
         if tauExec.useEBS or tauExec.useMemory:
             env["TAU_TRACE"] = "0"
@@ -215,7 +230,7 @@ papiMultiplexEnv = TauEnv("papiMultiplexEnv")
 papiMultiplexEnv.requiresPAPI = True
 papiMultiplexEnv.environment["TAU_PAPI_MULTIPLEXING"] = "1"
 papiMultiplexEnv.environment["TAU_TRACE"] = "0"
-papiMultiplexEnv.metricsOverride = (
+papiMultiplexEnv.environment["TAU_METRICS"] = (
     "TIME:PAPI_L1_DCM:PAPI_L2_DCM:PAPI_L2_DCR:"
     "PAPI_TOT_INS:PAPI_TOT_CYC:PAPI_BR_INS:PAPI_BR_MSP"
 )
@@ -232,6 +247,9 @@ mpitEnv.environment["TAU_MPI_T_CVAR_METRICS"] = "MPIR_CVAR_VBUF_POOL_CONTROL,MPI
 mpitEnv.environment["TAU_MPI_T_CVAR_VALUES"] = "1,1,21"
 
 # Lightweight profile-only environment for linker/parser/manual-API smoke tests.
+# TAU_METRICS is intentionally omitted so resolveFor() enables the platform's
+# PAPI metrics (which catches PAPI+MPI/fork regressions like validate/pdtmpigf
+# and fork_test).
 smokeEnv = TauEnv("smokeEnv")
 smokeEnv.environment = {
     "TAU_PROFILE": "1",
@@ -241,7 +259,6 @@ smokeEnv.environment = {
     "TAU_TRACK_MESSAGE": "0",
     "TAU_TRACK_IO_PARAMS": "0",
     "OMP_NUM_THREADS": "4",
-    "TAU_METRICS": "TIME",
 }
 
 # Exercises TAU plugin discovery & lifecycle hooks via libTAU-null-plugin.so
@@ -254,6 +271,8 @@ nullPluginEnv.environment["TAU_PLUGINS"] = "libTAU-null-plugin.so"
 nullPluginEnv.environment["TAU_PLUGINS_PATH"] = TAU_SHARED_DIR
 
 # Focused environments for EBS / PAPI / allocator deadlock stress tests.
+# TAU_METRICS is intentionally omitted so resolveFor() exercises platform PAPI
+# counters alongside EBS/allocator stress.
 ebsStressEnv = TauEnv("ebsStressEnv")
 ebsStressEnv.environment = {
     "TAU_PROFILE": "1",
@@ -264,7 +283,6 @@ ebsStressEnv.environment = {
     "TAU_TRACK_IO_PARAMS": "0",
     "TAU_EBS_PERIOD": "200",
     "MALLOC_ARENA_MAX": "1",
-    "TAU_METRICS": "TIME",
 }
 
 ebsStressMeasureTauEnv = TauEnv("ebsStressMeasureTauEnv")
@@ -278,6 +296,7 @@ ebsStressPapiOverflowEnv.environment["TAU_EBS_SOURCE"] = "PAPI_TOT_CYC"
 ebsStressPapiOverflowEnv.environment["TAU_EBS_PERIOD"] = "100000"
 
 # Focused environments for non-EBS stochastic locking & tracer-flush stress tests.
+# TAU_METRICS is intentionally omitted to inherit platform PAPI counters.
 lockStressEnv = TauEnv("lockStressEnv")
 lockStressEnv.environment = {
     "TAU_PROFILE": "1",
@@ -287,7 +306,6 @@ lockStressEnv.environment = {
     "TAU_TRACK_MESSAGE": "0",
     "TAU_TRACK_IO_PARAMS": "0",
     "MALLOC_ARENA_MAX": "1",
-    "TAU_METRICS": "TIME",
 }
 
 lockStressTraceOtf2Env = TauEnv("lockStressTraceOtf2Env")
@@ -299,7 +317,6 @@ lockStressTraceOtf2Env.environment = {
     "TAU_BUFFER_SIZE": "2048",
     "TAU_CALLPATH": "0",
     "MALLOC_ARENA_MAX": "1",
-    "TAU_METRICS": "TIME",
 }
 
 lockStressTracePerfettoEnv = TauEnv("lockStressTracePerfettoEnv")
@@ -311,16 +328,15 @@ lockStressTracePerfettoEnv.environment = {
     "TAU_BUFFER_SIZE": "2048",
     "TAU_CALLPATH": "0",
     "MALLOC_ARENA_MAX": "1",
-    "TAU_METRICS": "TIME",
 }
 
 # Self-normalizing overhead microbenchmark environments (TAU_THROTTLE=0 so hot
-# benchmark timers are never throttled mid-measurement).
+# benchmark timers are never throttled mid-measurement).  Each pins TAU_METRICS
+# explicitly so per-mode overhead measurements are not skewed by extra counters.
 def _make_overhead_env(name, mode, iters, trace_fmt=None, callpath="0",
                        metrics="TIME", requires_papi=False):
     env = TauEnv(name)
     env.requiresPAPI = requires_papi
-    env.metricsOverride = metrics
     env.extraArgs = f"--mode {mode} --iters {iters}"
     env.environment = {
         "TAU_PROFILE": "1",
@@ -451,11 +467,15 @@ oneAPIExec = TauExec(" -l0", "oneAPIExec") #-syscall
 oneAPIExec.useTauExec = True
 
 class TestApp:
-    def __init__(self, buildDir, binName, tauExample=False):
+    def __init__(self, buildDir, binName, tauExample=False, name=""):
         self.tauExample=tauExample
         self.buildDir = buildDir
         self.binDir = buildDir
         self.binName = binName
+        # Canonical unique identifier for filtering (--tests / --skip-tests) and
+        # per-platform config.skip_tests.  Defaults to buildDir; set explicitly
+        # when multiple TestApps share a buildDir (e.g. ebs_stress_mpi, mm_serial).
+        self.name = name or buildDir
         self.arguments = ""
         self.buildCommand = "make clean; make"
 
@@ -487,6 +507,10 @@ class TestApp:
         self.requireSamples = False
         self.ioMemVerify = ""
 
+    def matches(self, selector):
+        """Return True if selector matches this test's canonical name or buildDir."""
+        return selector == self.name or selector == self.buildDir
+
 class OutputTester:
     def __init__(self, testCommands):
         self.testCommands = testCommands
@@ -498,6 +522,7 @@ rocmTest.tauBuilders.remove(CompInstTauBuild)
 rocmTest.tauExec.clear()
 rocmTest.tauExec.append(rocmActivityExec)
 rocmTest.tauExec.append(rocmExec)
+rocmTest.expectedStdout = "PASSED!"
 
 rocmHipVecAdd = TestApp("gpu/hip/vectorAdd", "./vectoradd_hip.exe", tauExample=True)
 rocmHipVecAdd.buildCommand = "make clean; make ./vectoradd_hip.exe"
@@ -505,19 +530,23 @@ rocmHipVecAdd.useTauComp = False
 rocmHipVecAdd.tauBuilders = [DefaultTauBuild]
 rocmHipVecAdd.tauExec = [rocmActivityExec, rocmExec]
 rocmHipVecAdd.tauEnv = [defaultEnv, otf2Env]
+rocmHipVecAdd.expectedStdout = "PASSED!"
 
 oneAPITest = TestApp("gpu/oneapi/complex_mult", "./complex_mult.exe", tauExample=True)
 oneAPITest.buildCommand = "make"
 oneAPITest.tauBuilders.remove(CompInstTauBuild)
 oneAPITest.tauExec.clear()
 oneAPITest.tauExec.append(oneAPIExec)
+oneAPITest.expectedStdout = "Complex multiplication successfully run on the device"
 
 phaseTestCpp = TestApp("phase/c++", "./simple")
+phaseTestCpp.expectedStdout = "Iteration 4"
 pthreadTestCpp = TestApp("threads_clean", "./hello", tauExample=True)
 # pthreadTestCpp.tauExec.remove(ioMemExec)
 # pthreadTestCpp.tauExec.remove(ioMemEbsExec)
 pthreadTestCpp.useTauComp = True
 pthreadTestCpp.tauEnv = list(pthreadTestCpp.tauEnv) + [nullPluginEnv]
+pthreadTestCpp.expectedStdout = "Exiting main ..."
 minimalHello = TestApp("instrument_clean", "./simple", tauExample=True)
 minimalHello.useTauComp = True
 minimalHello.tauBuilders = list(minimalHello.tauBuilders) + [SALTTauBuild, LLVMTauBuild]
@@ -525,12 +554,14 @@ minimalHello.tauEnv = list(minimalHello.tauEnv) + [
     papiMultiplexEnv, nullPluginEnv, compEnv, callsiteEnv,
     heapHeadroomEnv, ebsUnwindEnv, memLeakEnv, throttleEnv,
 ]
+minimalHello.expectedStdout = "Using quicksort,"
 
-minimalHelloNoPdt = TestApp("instrument_clean", "./simple", tauExample=True)
+minimalHelloNoPdt = TestApp("instrument_clean", "./simple", tauExample=True, name="instrument_clean_no_pdt")
 minimalHelloNoPdt.useTauComp = True
 minimalHelloNoPdt.tauBuilders = [CompInstTauBuild]
 minimalHelloNoPdt.tauExec = [noExec, ebsExec, ioMemExec]
 minimalHelloNoPdt.tauEnv = [defaultEnv]
+minimalHelloNoPdt.expectedStdout = "Using quicksort,"
 
 forkTest = TestApp("fork_test", "./fork_test", tauExample=False)
 forkTest.rootDir = "programs"
@@ -553,13 +584,15 @@ mpiF08Test = TestApp("mpi_f08", "./mpi_f08_test", tauExample=False)
 mpiF08Test.rootDir = "programs"
 mpiF08Test.useMPI = True
 mpiF08Test.useTauComp = True
+mpiF08Test.configRequirements = {"use_mpi_f08": True}
 mpiF08Test.stubRequirements = ["TAU_F90"]
 mpiF08Test.tauBuilders = [DefaultTauBuild, CompInstTauBuild]
 mpiF08Test.tauExec = [noExec]
 mpiF08Test.tauEnv = [smokeEnv, mergedEnv]
 mpiF08Test.expectedStdout = "MPI_F08_OK"
 
-def _make_validate_app(subdir, use_mpi=False, stub_reqs=None, build_cmd=None):
+def _make_validate_app(subdir, use_mpi=False, stub_reqs=None, build_cmd=None,
+                       expected_stdout=""):
     """Create a lightweight TestApp for a non-redundant examples/validate/* test."""
     app = TestApp("validate/" + subdir, "./simple", tauExample=True)
     app.useMPI = use_mpi
@@ -571,35 +604,41 @@ def _make_validate_app(subdir, use_mpi=False, stub_reqs=None, build_cmd=None):
         app.stubRequirements = list(stub_reqs)
     if build_cmd:
         app.buildCommand = build_cmd
+    if expected_stdout:
+        app.expectedStdout = expected_stdout
     return app
 
 # Non-redundant examples/validate/* tests covering static $(TAU_LIBS) manual APIs,
 # Fortran/mixed-language linking, Fortran CompInst & PDT parsers, and select.tau.
-validateC = _make_validate_app("c")
-validateCpp = _make_validate_app("cpp")
-validateFflink = _make_validate_app("fflink", stub_reqs=["TAU_F90"])
-validateFclink = _make_validate_app("fclink", stub_reqs=["TAU_F90"])
-validateFcpplink = _make_validate_app("fcpplink", stub_reqs=["TAU_F90"])
-validateCompF = _make_validate_app("compf", stub_reqs=["TAU_F90", "TAU_COMPINST_OPTION"])
-validatePdtC = _make_validate_app("pdtc", stub_reqs=["PDTDIR"])
+validateC = _make_validate_app("c", expected_stdout="Hello, world")
+validateCpp = _make_validate_app("cpp", expected_stdout="Hello, world:")
+validateFflink = _make_validate_app("fflink", stub_reqs=["TAU_F90"], expected_stdout="Iteration =")
+validateFclink = _make_validate_app("fclink", stub_reqs=["TAU_F90"], expected_stdout="407")
+validateFcpplink = _make_validate_app("fcpplink", stub_reqs=["TAU_F90"], expected_stdout="407")
+validateCompF = _make_validate_app(
+    "compf", stub_reqs=["TAU_F90", "TAU_COMPINST_OPTION"], expected_stdout="407",
+)
+validatePdtC = _make_validate_app("pdtc", stub_reqs=["PDTDIR"], expected_stdout="Hello, world")
 validatePdtF = _make_validate_app(
     "pdtf", stub_reqs=["TAU_F90", "PDTDIR"],
     build_cmd="make clean; rm -f *.inst.*; make",
+    expected_stdout="407",
 )
 validatePdtGF = _make_validate_app(
     "pdtgf", stub_reqs=["TAU_F90", "PDTDIR"],
     build_cmd="make clean; rm -f *.inst.*; make",
+    expected_stdout="407",
 )
-validateMpiC = _make_validate_app("mpic", use_mpi=True)
-validateMpiF = _make_validate_app("mpif", use_mpi=True, stub_reqs=["TAU_F90"])
+validateMpiC = _make_validate_app("mpic", use_mpi=True, expected_stdout="wall clock time for 1")
+validateMpiF = _make_validate_app("mpif", use_mpi=True, stub_reqs=["TAU_F90"], expected_stdout="done.")
 validatePdtMpiGF = _make_validate_app(
-    "pdtmpigf", use_mpi=True, stub_reqs=["TAU_F90", "PDTDIR"],
+    "pdtmpigf", use_mpi=True, stub_reqs=["TAU_F90", "PDTDIR"], expected_stdout="done.",
 )
 
 # ---------------------------------------------------------------------------
 # Harness-owned stress tests (tau2-testsuite/programs/)
 # ---------------------------------------------------------------------------
-ebsStressPthread = TestApp("ebs_stress", "./ebs_stress_pthread", tauExample=False)
+ebsStressPthread = TestApp("ebs_stress", "./ebs_stress_pthread", tauExample=False, name="ebs_stress_pthread")
 ebsStressPthread.rootDir = "programs"
 ebsStressPthread.buildCommand = "make clean; make pthread"
 ebsStressPthread.useTauComp = True
@@ -610,7 +649,7 @@ ebsStressPthread.timeout = 120
 ebsStressPthread.expectedStdout = "STRESS_TEST_OK"
 ebsStressPthread.requireSamples = True
 
-ebsStressMpi = TestApp("ebs_stress", "./ebs_stress_mpi", tauExample=False)
+ebsStressMpi = TestApp("ebs_stress", "./ebs_stress_mpi", tauExample=False, name="ebs_stress_mpi")
 ebsStressMpi.rootDir = "programs"
 ebsStressMpi.buildCommand = "make clean; make mpi"
 ebsStressMpi.useMPI = True
@@ -622,7 +661,7 @@ ebsStressMpi.timeout = 120
 ebsStressMpi.expectedStdout = "STRESS_TEST_OK"
 ebsStressMpi.requireSamples = True
 
-ebsStressOmp = TestApp("ebs_stress", "./ebs_stress_omp", tauExample=False)
+ebsStressOmp = TestApp("ebs_stress", "./ebs_stress_omp", tauExample=False, name="ebs_stress_omp")
 ebsStressOmp.rootDir = "programs"
 ebsStressOmp.buildCommand = "make clean; make omp"
 ebsStressOmp.useTauComp = True
@@ -633,7 +672,7 @@ ebsStressOmp.timeout = 120
 ebsStressOmp.expectedStdout = "STRESS_TEST_OK"
 ebsStressOmp.requireSamples = True
 
-lockStressPthread = TestApp("lock_stress", "./lock_stress_pthread", tauExample=False)
+lockStressPthread = TestApp("lock_stress", "./lock_stress_pthread", tauExample=False, name="lock_stress_pthread")
 lockStressPthread.rootDir = "programs"
 lockStressPthread.buildCommand = "make clean; make pthread"
 lockStressPthread.useTauComp = True
@@ -643,7 +682,7 @@ lockStressPthread.tauEnv = [lockStressEnv, lockStressTraceOtf2Env, lockStressTra
 lockStressPthread.timeout = 60
 lockStressPthread.expectedStdout = "LOCK_STRESS_OK"
 
-lockStressOmp = TestApp("lock_stress", "./lock_stress_omp", tauExample=False)
+lockStressOmp = TestApp("lock_stress", "./lock_stress_omp", tauExample=False, name="lock_stress_omp")
 lockStressOmp.rootDir = "programs"
 lockStressOmp.buildCommand = "make clean; make omp"
 lockStressOmp.useTauComp = True
@@ -666,7 +705,7 @@ overheadBenchPthread.tauEnv = [
 overheadBenchPthread.timeout = 90
 overheadBenchPthread.expectedStdout = "TAU_OVERHEAD_SAMPLE="
 
-ioMemCheckSerial = TestApp("io_mem_check", "./io_mem_check_serial", tauExample=False)
+ioMemCheckSerial = TestApp("io_mem_check", "./io_mem_check_serial", tauExample=False, name="io_mem_check_serial")
 ioMemCheckSerial.rootDir = "programs"
 ioMemCheckSerial.buildCommand = "make clean; make serial"
 ioMemCheckSerial.useTauComp = True
@@ -677,7 +716,7 @@ ioMemCheckSerial.timeout = 60
 ioMemCheckSerial.expectedStdout = "IO_MEM_CHECK_OK"
 ioMemCheckSerial.ioMemVerify = "serial"
 
-ioMemCheckPthread = TestApp("io_mem_check", "./io_mem_check_pthread", tauExample=False)
+ioMemCheckPthread = TestApp("io_mem_check", "./io_mem_check_pthread", tauExample=False, name="io_mem_check_pthread")
 ioMemCheckPthread.rootDir = "programs"
 ioMemCheckPthread.buildCommand = "make clean; make pthread"
 ioMemCheckPthread.useTauComp = True
@@ -688,16 +727,18 @@ ioMemCheckPthread.timeout = 60
 ioMemCheckPthread.expectedStdout = "IO_MEM_CHECK_OK"
 ioMemCheckPthread.ioMemVerify = "pthread"
 
-matmultF90 = TestApp("mm", "./matmult")
+matmultF90 = TestApp("mm", "./matmult", name="mm_mpi")
 matmultF90.useMPI = True
 matmultF90.useTauComp = True
 matmultF90.tauBuilders = list(matmultF90.tauBuilders) + [SALTTauBuild, LLVMTauBuild]
+matmultF90.expectedStdout = "Done."
 
-mmC = TestApp("mm", "./matmult")
+mmC = TestApp("mm", "./matmult", name="mm_c")
 mmC.useMPI = True
 mmC.useTauComp = True
+mmC.expectedStdout = "Done."
 
-matmultF90ProfileOnlyMPI = TestApp("mm", "./matmult")
+matmultF90ProfileOnlyMPI = TestApp("mm", "./matmult", name="mm_mpi_profile_only")
 matmultF90ProfileOnlyMPI.useMPI = True
 matmultF90ProfileOnlyMPI.useTauComp = False
 # matmultF90ProfileOnlyMPI.tauBuilders.remove(SharedTauBuild)
@@ -705,9 +746,10 @@ matmultF90ProfileOnlyMPI.tauExec.remove(ebsExec)
 matmultF90ProfileOnlyMPI.tauEnv.remove(mergedEnv)
 matmultF90ProfileOnlyMPI.tauBuilders.remove(CompInstTauBuild)
 matmultF90ProfileOnlyMPI.tauExec.remove(ioMemExec)
+matmultF90ProfileOnlyMPI.expectedStdout = "Done."
 
 # Add the MPIT environment here
-matmultF90ProfileOnlyMPIWithMPIT = TestApp("mm", "./matmult")
+matmultF90ProfileOnlyMPIWithMPIT = TestApp("mm", "./matmult", name="mm_mpi_mpit")
 matmultF90ProfileOnlyMPIWithMPIT.useMPI = True
 matmultF90ProfileOnlyMPIWithMPIT.useTauComp = False
 # matmultF90ProfileOnlyMPIWithMPIT.tauBuilders.remove(SharedTauBuild)
@@ -716,18 +758,21 @@ matmultF90ProfileOnlyMPIWithMPIT.tauEnv.remove(mergedEnv)
 matmultF90ProfileOnlyMPIWithMPIT.tauBuilders.remove(CompInstTauBuild)
 matmultF90ProfileOnlyMPIWithMPIT.tauExec.remove(ioMemExec)
 matmultF90ProfileOnlyMPIWithMPIT.tauEnv.append(mpitEnv)
+matmultF90ProfileOnlyMPIWithMPIT.expectedStdout = "Done."
 
-matmultF90Serial = TestApp("mm", "./matmult")
+matmultF90Serial = TestApp("mm", "./matmult", name="mm_serial")
 matmultF90Serial.useMPI = False
 matmultF90Serial.useTauComp = True
+matmultF90Serial.expectedStdout = "Done."
 
 gompWrapper = TestApp("gomp_wrapper", "./matmult")
 gompWrapper.useMPI = False
 gompWrapper.useTauComp = True
+gompWrapper.expectedStdout = "Done."
 
 # Python instrumentation tests.  No compilation step is needed; the TAU
 # Python module is loaded at runtime via tau_python or the pytau import.
-pythonAutoTest = TestApp("python", "python3", tauExample=True)
+pythonAutoTest = TestApp("python", "python3", tauExample=True, name="python_auto")
 pythonAutoTest.arguments = "auto.py"
 pythonAutoTest.buildCommand = "true"  # no compilation
 pythonAutoTest.useTauComp = False
@@ -735,8 +780,9 @@ pythonAutoTest.tauBuilders = [DefaultTauBuild]
 pythonAutoTest.tauExec = [noExec]
 pythonAutoTest.testEnv = {"PYTHONPATH": TAU_PYTHON_BINDINGS_DIR}
 pythonAutoTest.configRequirements = {"use_libpython": True}
+pythonAutoTest.expectedStdout = "Inside f2: sleeping for 2 secs..."
 
-pythonManualTest = TestApp("python", "python3", tauExample=True)
+pythonManualTest = TestApp("python", "python3", tauExample=True, name="python_manual")
 pythonManualTest.arguments = "manual.py"
 pythonManualTest.buildCommand = "true"  # no compilation
 pythonManualTest.useTauComp = False
@@ -744,23 +790,27 @@ pythonManualTest.tauBuilders = [DefaultTauBuild]
 pythonManualTest.tauExec = [noExec]
 pythonManualTest.testEnv = {"PYTHONPATH": TAU_PYTHON_BINDINGS_DIR}
 pythonManualTest.configRequirements = {"use_libpython": True}
+pythonManualTest.expectedStdout = "Sleeping for 2 secs ..."
 
-pythonTauPythonTest = TestApp("python", "tau_python", tauExample=True)
+pythonTauPythonTest = TestApp("python", "tau_python", tauExample=True, name="python_tau_python")
 pythonTauPythonTest.arguments = "-T serial,python firstprime.py"
 pythonTauPythonTest.buildCommand = "true"  # no compilation
 pythonTauPythonTest.useTauComp = False
 pythonTauPythonTest.tauBuilders = [DefaultTauBuild]
 pythonTauPythonTest.tauExec = [noExec]
+pythonTauPythonTest.expectedStdout = "The first prime number after"
 
 ompCxx = TestApp("openmp/multitask_openmp", "./multitask_openmp", tauExample=True)
 ompCxx.useMPI = False
 ompCxx.useTauComp = True
+ompCxx.expectedStdout = "Normal end of execution."
 
 NPBBT = TestApp("NPB3.4-MPI", "./bin/bt.W.x", tauExample=True)
 NPBBT.useMPI = True
 NPBBT.useTauComp = True
 NPBBT.buildCommand = "make clean; make bt NPROCS=4 CLASS=W"
 NPBBT.tauEnv = list(NPBBT.tauEnv) + [papiMultiplexEnv]
+NPBBT.expectedStdout = "Verification Successful"
 # TESTING NPB ALONE
 # NPBBT.tauBuilders.remove(DefaultTauBuild)
 # NPBBT.tauExec.remove(noExec)
@@ -780,6 +830,7 @@ cudaStream.tauExec.append(cuptiPcExec)
 # Only shared seems to work so remove these two
 #cudaStream.tauBuilders.remove(DefaultTauBuild)
 cudaStream.tauBuilders.remove(CompInstTauBuild)
+cudaStream.expectedStdout = "blocks:"
 
 cudaMpiTest = TestApp("gpu/cuda/mpi_cuda", "./add", tauExample=True)
 cudaMpiTest.useMPI = True
@@ -787,6 +838,7 @@ cudaMpiTest.useTauComp = False
 cudaMpiTest.tauBuilders = [DefaultTauBuild]
 cudaMpiTest.tauExec = [cuptiExec]
 cudaMpiTest.tauEnv = [defaultEnv, mergedEnv, otf2Env]
+cudaMpiTest.expectedStdout = "Test PASSED"
 
 cudaOMP = TestApp("gpu/cuda/hybrid_omp_cuda", "./matmult", tauExample=True)
 cudaOMP.tauExec.remove(noExec)

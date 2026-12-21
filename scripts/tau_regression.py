@@ -1196,21 +1196,122 @@ def buildTAU(config, options):
     return retval
 
 
-def filter_buildapps(buildapps, test_names):
-    """Return a filtered copy of buildapps restricted to the given buildDir names.
+_SKIPPED_TESTS = []
 
-    Each TAUConfiguration's .tests list is replaced with only those TestApps
-    whose buildDir appears in test_names.  TAUConfigurations with no surviving
-    tests are dropped entirely, so their TAU build is also skipped.
 
-    Passing None or an empty list returns buildapps unchanged.
+def _test_label(test):
+    """Return a human-readable label for a TestApp (name, plus buildDir if distinct)."""
+    tname = getattr(test, "name", "") or test.buildDir
+    if tname != test.buildDir:
+        return f"{tname} ({test.buildDir})"
+    return tname
+
+
+def _test_matches_any(test, selectors):
+    """Return True if any selector matches test.name or test.buildDir."""
+    if not selectors:
+        return False
+    tname = getattr(test, "name", test.buildDir)
+    return (tname in selectors) or (test.buildDir in selectors)
+
+
+def _lookup_skip_reason(test, skip_map):
+    """Return the skip reason for test from a {name_or_buildDir: reason} dict, or None."""
+    if not skip_map:
+        return None
+    tname = getattr(test, "name", test.buildDir)
+    if tname in skip_map:
+        return skip_map[tname] or "disabled in config.skip_tests"
+    if test.buildDir in skip_map:
+        return skip_map[test.buildDir] or "disabled in config.skip_tests"
+    return None
+
+
+def _record_skip(tau_config_label, test, reason, sink=None):
+    """Record a skipped test for the end-of-run Skipped Tests Summary table."""
+    target = _SKIPPED_TESTS if sink is None else sink
+    tname = getattr(test, "name", "") or test.buildDir
+    target.append((tau_config_label, tname, test.buildDir, reason))
+
+
+def format_skipped_tests_html(skipped):
+    """Render an HTML summary table of all skipped tests and their reasons."""
+    if not skipped:
+        return ""
+    rows = []
+    for conf_label, tname, bdir, reason in skipped:
+        test_disp = f"{tname} ({bdir})" if tname != bdir else tname
+        rows.append(
+            "<tr>"
+            f"<td style='padding:4px 10px;border:1px solid #333'>{html.escape(str(conf_label))}</td>"
+            f"<td style='padding:4px 10px;border:1px solid #333'>{html.escape(str(test_disp))}</td>"
+            f"<td style='padding:4px 10px;border:1px solid #333'>{html.escape(str(reason))}</td>"
+            "</tr>"
+        )
+    return (
+        "<table style='border-collapse:collapse;margin:8px 0;font-size:0.95em'>"
+        "<thead><tr>"
+        "<th style='padding:4px 10px;border:1px solid #444;text-align:left'>TAU Config</th>"
+        "<th style='padding:4px 10px;border:1px solid #444;text-align:left'>Test</th>"
+        "<th style='padding:4px 10px;border:1px solid #444;text-align:left'>Reason</th>"
+        "</tr></thead><tbody>"
+        + "".join(rows)
+        + "</tbody></table>"
+    )
+
+
+def filter_buildapps(buildapps, test_names, skip_tests=None,
+                     config_skip_tests=None, record_skips=None):
+    """Filter buildapps by include list (--tests), config.skip_tests, and --skip-tests.
+
+    Selectors match either TestApp.name (e.g. 'io_mem_check_serial', 'mm_serial')
+    or TestApp.buildDir (e.g. 'io_mem_check', 'mm').
+
+    Precedence:
+      1. test_names (--tests): if non-empty, keep only matching tests.
+      2. config_skip_tests (config.skip_tests): skip matching tests unless
+         explicitly requested via test_names (in which case a note is logged).
+      3. skip_tests (--skip-tests): always skip matching tests (even if matched
+         by test_names, e.g. '--tests mm --skip-tests mm_serial').
+
+    TAUConfigurations with no surviving tests are dropped entirely so unused
+    TAU builds are skipped.  Passing no filters returns buildapps unchanged.
     """
-    if not test_names:
+    include_set = set(test_names) if test_names else set()
+    cli_skip_set = set(skip_tests) if skip_tests else set()
+    cfg_skip_map = dict(config_skip_tests) if config_skip_tests else {}
+
+    if not include_set and not cli_skip_set and not cfg_skip_map:
         return buildapps
-    names = set(test_names)
+
     result = []
     for tauconf in buildapps:
-        tauconf.tests = [t for t in tauconf.tests if t.buildDir in names]
+        kept = []
+        for t in tauconf.tests:
+            if include_set and not _test_matches_any(t, include_set):
+                continue
+            if _test_matches_any(t, cli_skip_set):
+                reason = "skipped via --skip-tests"
+                output(f"Skipping {_test_label(t)} in {tauconf.execArgs} ({reason})")
+                if record_skips is not None:
+                    _record_skip(tauconf.execArgs, t, reason, sink=record_skips)
+                continue
+            cfg_reason = _lookup_skip_reason(t, cfg_skip_map)
+            if cfg_reason is not None:
+                if include_set:
+                    output(
+                        f"NOTE: running {_test_label(t)} in {tauconf.execArgs} despite "
+                        f"config.skip_tests ({cfg_reason}) because it was explicitly "
+                        f"requested via --tests."
+                    )
+                else:
+                    reason = f"config.skip_tests: {cfg_reason}"
+                    output(f"Skipping {_test_label(t)} in {tauconf.execArgs} ({reason})")
+                    if record_skips is not None:
+                        _record_skip(tauconf.execArgs, t, reason, sink=record_skips)
+                    continue
+            kept.append(t)
+        tauconf.tests = kept
         if tauconf.tests:
             result.append(tauconf)
     return result
@@ -3959,8 +4060,9 @@ def RunAllTests(config, buildApps):
                 unmet = [k for k, v in tauTest.configRequirements.items()
                          if getattr(config, k, None) != v]
                 if unmet:
-                    output("Skipping " + tauTest.buildDir +
-                           " (unmet requirements: " + ", ".join(unmet) + ")")
+                    reason = "unmet config requirement(s): " + ", ".join(unmet)
+                    output("Skipping " + _test_label(tauTest) + " (" + reason + ")")
+                    _record_skip(tauBuild.execArgs, tauTest, reason)
                     continue
                 # Skip tests whose stubRequirements are empty/absent in TAU_MAKEFILE.
                 stub_reqs = getattr(tauTest, "stubRequirements", [])
@@ -3969,10 +4071,11 @@ def RunAllTests(config, buildApps):
                     if not _read_tau_makefile_value(v, tauBuild.stub)
                 ]
                 if missing_stub_vars:
-                    output("Skipping " + tauTest.buildDir +
-                           " (missing stub var(s): " + ", ".join(missing_stub_vars) + ")")
+                    reason = "missing stub var(s): " + ", ".join(missing_stub_vars)
+                    output("Skipping " + _test_label(tauTest) + " (" + reason + ")")
+                    _record_skip(tauBuild.execArgs, tauTest, reason)
                     continue
-                outputHeader("Testing " + tauTest.buildDir)
+                outputHeader("Testing " + _test_label(tauTest))
                 cdres = chdir(_resolve_test_dir(tauTest))
                 if cdres != 0:
                     error("Test directory not found! Aborting!")
@@ -4150,17 +4253,22 @@ def RunAllTests(config, buildApps):
 if __name__ == "__main__":
     _parser = argparse.ArgumentParser(
         description="TAU regression worker — runs on the remote test machine.",
-        usage="tau_regression.py <configuration> [run_root] [--tests DIR ...]",
+        usage="tau_regression.py <configuration> [run_root] [--tests TEST ...] [--skip-tests TEST ...]",
     )
     _parser.add_argument("configuration",
                          help="Config name from configs.py")
     _parser.add_argument("run_root", nargs="?", default=os.environ.get("HOME", "/tmp"),
                          help="Root directory for the test tree (default: $HOME)")
     _parser.add_argument(
-        "--tests", nargs="+", metavar="DIR",
-        help="Restrict to tests whose buildDir matches one of these names. "
+        "--tests", nargs="+", metavar="TEST",
+        help="Restrict to tests whose name or buildDir matches one of these values. "
              "TAU configurations with no matching tests are skipped entirely, "
-             "so only the necessary TAU builds are performed.",
+             "so only the necessary TAU builds are performed. Overrides config.skip_tests.",
+    )
+    _parser.add_argument(
+        "--skip-tests", nargs="+", metavar="TEST",
+        help="Exclude tests whose name or buildDir matches one of these values. "
+             "Always applied (even when combined with --tests).",
     )
     _args = _parser.parse_args()
 
@@ -4336,7 +4444,13 @@ function toggleAll(open) {
         test_no_pdt=getattr(config, "test_no_pdt", False),
     )
 
-    buildApps = filter_buildapps(buildApps, _args.tests)
+    buildApps = filter_buildapps(
+        buildApps,
+        _args.tests,
+        skip_tests=_args.skip_tests,
+        config_skip_tests=getattr(config, "skip_tests", None),
+        record_skips=_SKIPPED_TESTS,
+    )
 
     checkMpiSanity(config, buildApps)
     checkPythonSanity(config, buildApps)
@@ -4360,6 +4474,10 @@ function toggleAll(open) {
         print(overhead_tracker.format_overhead_html(oh_record))
         for oh_warn in overhead_tracker.check_immediate_invariants(_OVERHEAD_SAMPLES):
             warning(oh_warn)
+
+    if _SKIPPED_TESTS:
+        outputHeader("Skipped Tests Summary")
+        print(format_skipped_tests_html(_SKIPPED_TESTS))
 
     if config.mpiShutdown != "":
         system(config.mpiShutdown)

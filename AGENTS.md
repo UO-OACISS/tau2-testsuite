@@ -116,7 +116,9 @@ tau2-testsuite/
 
 5. **Dynamic Environment Tokens & Applicability Gating in `tests.py`**
    - Both `TestApp.testEnv` and `TauEnv.environment` support `@@TAU_MAKEFILE:BINDINGS_DIR@@`, `@@TAU_MAKEFILE:SHARED_DIR@@`, and `@@TAU_MAKEFILE:<VAR>@@`, resolved at test time from the active `TAU_MAKEFILE`.
-   - `TestApp.configRequirements` gates tests on `Configuration` attributes (e.g., `{"use_libpython": True}`), while `TestApp.stubRequirements` gates on non-empty variables in the active stub Makefile (e.g., `["TAU_F90"]`, `["TAU_F90", "PDTDIR"]`).
+   - `TestApp.name` provides a canonical unique identifier (defaulting to `buildDir`, explicitly set when multiple `TestApp`s share a `buildDir`, e.g., `io_mem_check_serial`, `ebs_stress_mpi`, `mm_serial`, `python_auto`). Selectors in `--tests`, `--skip-tests`, and `Configuration.skip_tests` match either `TestApp.name` or `TestApp.buildDir`.
+   - `TestApp.configRequirements` gates tests on `Configuration` capability flags (e.g., `{"use_libpython": True}`, `{"use_mpi_f08": True}`), while `TestApp.stubRequirements` gates on non-empty variables in the active stub Makefile (e.g., `["TAU_F90"]`, `["TAU_F90", "PDTDIR"]`).
+   - `Configuration.skip_tests` (`dict[str, str]`, mapping test `name` or `buildDir` to a reason string) allows per-platform single-test skips or temporary xfails without adding ad-hoc booleans; explicitly requesting a test via `--tests` overrides `config.skip_tests` (with a log note), while `--skip-tests` always excludes. All skipped tests (from `config.skip_tests`, `--skip-tests`, `configRequirements`, and `stubRequirements`) are summarized in a **"Skipped Tests Summary"** table at the end of each HTML report.
    - `TauBuilder.requiresSalt` / `requiresLLVMPlugin`, `TauExec.requiresCudaPcSampling`, and `TauEnv` flags (`requiresMPI`, `requiresPAPI`, `requiresLibunwind`, `noExecOnly`, `ebsOnly`, `memOnly`, `requiredPluginFile`, `extraArgs`) prevent redundant runs and skip cleanly when optional dependencies are absent.
 
 6. **Fortran Legacy Flags on Non-GCC Compilers**
@@ -142,6 +144,9 @@ python3 -m py_compile scripts/tau_regression.py scripts/runtests.py \
 
 # Run a fast, targeted test on a single platform without updating git or emailing
 python3 scripts/runtests.py --configs yu --tests instrument_clean --no-update --no-email
+
+# Run all tests except slow/known-hanging ones on a single platform
+python3 scripts/runtests.py --configs yu --skip-tests ebs_stress --no-update --no-email
 
 # Run concurrency stress and overhead microbenchmark tests on a single platform
 python3 scripts/runtests.py --configs yu --tests ebs_stress lock_stress overhead_bench --no-update --no-email

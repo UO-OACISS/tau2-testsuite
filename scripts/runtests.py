@@ -435,7 +435,8 @@ def local_copy(active_cfgs: list) -> None:
 # ── Per-platform remote SSH command ────────────────────────────────────────────
 
 def _build_remote_cmd(platform: str, cfg, profile_checks: bool = False,
-                      tests: list[str] | None = None) -> str:
+                      tests: list[str] | None = None,
+                      skip_tests: list[str] | None = None) -> str:
     """
     Build the shell command string executed remotely via:
         ssh <url> bash -l -c '<cmd>'
@@ -446,6 +447,10 @@ def _build_remote_cmd(platform: str, cfg, profile_checks: bool = False,
     dest    = configs.test_root(runroot, platform)
 
     tests_arg = (" --tests " + " ".join(shlex.quote(t) for t in tests)) if tests else ""
+    skip_tests_arg = (
+        (" --skip-tests " + " ".join(shlex.quote(t) for t in skip_tests))
+        if skip_tests else ""
+    )
 
     steps = [
         # Only module-load Python when python3 is missing or < 3.12; avoids
@@ -482,16 +487,20 @@ def _build_remote_cmd(platform: str, cfg, profile_checks: bool = False,
         f"cd {runroot}",
         # Export TAU_PROFILE_CHECKS when requested; tau_regression.py reads this.
         *((["export TAU_PROFILE_CHECKS=1"] if profile_checks else [])),
-        f"time python3 {dest}/scripts/tau_regression.py {platform} {runroot}{tests_arg}",
+        f"time python3 {dest}/scripts/tau_regression.py {platform} {runroot}{tests_arg}{skip_tests_arg}",
     ]
     return " && ".join(steps)
 
 
 def _run_platform(platform: str, cfg, html_path: pathlib.Path,
                   profile_checks: bool = False,
-                  tests: list[str] | None = None) -> int:
+                  tests: list[str] | None = None,
+                  skip_tests: list[str] | None = None) -> int:
     """SSH into cfg.url and run tau_regression.py, capturing all output to html_path."""
-    inner = _build_remote_cmd(platform, cfg, profile_checks=profile_checks, tests=tests)
+    inner = _build_remote_cmd(
+        platform, cfg, profile_checks=profile_checks,
+        tests=tests, skip_tests=skip_tests,
+    )
     cmd   = [
         "ssh",
         "-o", "BatchMode=yes",
@@ -512,7 +521,8 @@ def _run_platform(platform: str, cfg, html_path: pathlib.Path,
 
 def launch_tests(active_cfgs: list, date_dir: pathlib.Path, serial: bool = False,
                  profile_checks: bool = False,
-                 tests: list[str] | None = None) -> dict[str, int]:
+                 tests: list[str] | None = None,
+                 skip_tests: list[str] | None = None) -> dict[str, int]:
     """Launch all platforms in parallel; return {platform_name: exit_code}."""
     n = 1 if serial else (len(active_cfgs) or 1)
     platform_rcs: dict[str, int] = {}
@@ -525,6 +535,7 @@ def launch_tests(active_cfgs: list, date_dir: pathlib.Path, serial: bool = False
                 date_dir / f"{cfg.name}.html",
                 profile_checks,
                 tests,
+                skip_tests,
             ): cfg.name
             for cfg in active_cfgs
         }
@@ -819,12 +830,23 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--tests",
         nargs="+",
-        metavar="DIR",
+        metavar="TEST",
         help=(
-            "Restrict each remote worker to tests whose buildDir matches one "
-            "of these names (e.g. 'python', 'mm', 'instrument_clean'). "
-            "TAU configurations with no matching tests are skipped, so only "
-            "the necessary TAU builds are performed."
+            "Restrict each remote worker to tests whose name or buildDir matches "
+            "one of these values (e.g. 'python', 'python_auto', 'mm_serial', "
+            "'instrument_clean'). TAU configurations with no matching tests are "
+            "skipped, so only the necessary TAU builds are performed. Overrides "
+            "config.skip_tests."
+        ),
+    )
+    parser.add_argument(
+        "--skip-tests",
+        nargs="+",
+        metavar="TEST",
+        help=(
+            "Exclude tests whose name or buildDir matches one of these values "
+            "(e.g. 'ebs_stress', 'io_mem_check_pthread'). Always applied, even "
+            "when combined with --tests."
         ),
     )
     args = parser.parse_args()
@@ -933,6 +955,7 @@ def main() -> int:
                 active_cfgs, date_dir, serial=args.serial,
                 profile_checks=args.profile_checks,
                 tests=args.tests,
+                skip_tests=args.skip_tests,
             )
             tests_elapsed = time.monotonic() - t0
             lprint(f"  done in {tests_elapsed:.0f}s")

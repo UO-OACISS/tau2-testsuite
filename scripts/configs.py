@@ -86,6 +86,12 @@ class Configuration:
         self.use_libpython = False
         self.cuda_pc_sampling = False
         self.test_no_pdt = False
+        self.use_mpi_f08 = True
+        # Optional per-platform test skip map: {<test_name_or_buildDir>: "<reason>"}.
+        # Matches either TestApp.name (e.g. "io_mem_check_serial", "ebs_stress_mpi")
+        # or TestApp.buildDir (e.g. "gpu/cuda/cuda_streaming", "ebs_stress").
+        # Explicitly naming a test via --tests overrides skip_tests for fix verification.
+        self.skip_tests = {}
         configurations[self.name]=self
 
     def prepare(self):
@@ -432,7 +438,7 @@ tmpconfig = gilgamesh_nvhpc = ModuleConfiguration("gilgamesh_nvhpc", "craycnl")
 # PrgEnv-nvidia loaded, the PE wrappers front nvc/nvc++ and PE MPI is used
 # directly, so mpicc -show correctly reports nvc.
 tmpconfig.baseConfig = "-c++=CC -cc=cc -pdt_c++=g++"
-tmpconfig.f90 = "-fortran=nvfortran"
+#tmpconfig.f90 = "-fortran=ftn" #nvfortran"
 tmpconfig.pdt_config = " -GNU "
 tmpconfig.papi = "-papi=/home/users/wspear/bin/rhel8-x86_64/papi-git"
 #tmpconfig.libunwind = "-unwind=download"
@@ -452,6 +458,9 @@ tmpconfig.envVars |= {'EXTRA_FFLAGS':'-noswitcherror'}
 tmpconfig.url = "gilgamesh.nic.uoregon.edu"
 tmpconfig.runroot = "/home/users/wspear/regression"
 tmpconfig.use_libpython = True
+# Cray MPICH's NVIDIA build (nvidia/23.3 ABI across 8.1.25..9.0.1) does not
+# ship mpi_f08.mod or Fortran 2008 symbols in libmpifort_nvidia.so.
+tmpconfig.use_mpi_f08 = False
 
 tmpconfig = gary = ModuleConfiguration("gary", "craycnl")
 tmpconfig.baseConfig = "-c++=CC -cc=cc"  #-c++=nvc++ -cc=nvc -pdt_c++=g++"
