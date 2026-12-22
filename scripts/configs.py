@@ -335,10 +335,21 @@ tmpconfig.libunwind = "-unwind=download"
 #tmpconfig.rocm = "-roctracer=/opt/rocm-5.5.0/roctracer/ -rocprofiler=/opt/rocm-5.5.0/rocprofiler/ -rocm"
 #tmpconfig.rocm = "-roctracer=/opt/rocm-7.1.1 -rocprofiler=/opt/rocm-7.1.1 -rocm" #DEPRECATED
 tmpconfig.rocm = "-rocprofsdk -rocm"
-tmpconfig.mpiBefore = "mpirun -np 4 -mca prte_forward_signals SIGQUIT,SIGINT,SIGTERM,SIGUSR1,SIGUSR2"
+# Disable deprecated btl/openib so OpenMPI 4.1.6 uses UCX 1.20.0 cleanly for
+# both PML and MPI-3 RMA (btl/openib intermittently SIGSEGVs in setup_qps on
+# omnia even without TAU).
+tmpconfig.mpiBefore = "mpirun -np 4 --mca btl ^openib -mca prte_forward_signals SIGQUIT,SIGINT,SIGTERM,SIGUSR1,SIGUSR2"
 tmpconfig.mpi = "-mpi"
 #tmpconfig.useropt = " -useropt=-g3\ -Og"
-#tmpconfig.modules=["rocm/7.1.1", "java"] #[ "rocm/5.5.0" , "mpich/031021-llvm12" ] "openmpi/4.1.8_gcc13.2.0", 
+tmpconfig.modules = ["rocm/7.1.1", "java/22"]
+# Keep omnia's amdclang/amdflang-built OpenMPI 4.1.6 on PATH and pair it with
+# the Spack UCX 1.20.0 it was compiled against (its RUNPATH omits UCX, so it
+# otherwise loads Ubuntu's system libucp.so.0 1.16.0 and falls back to openib).
+tmpconfig.path = "/home/users/wspear/bin/SPACK/omnia/openmpi-4.1.6/bin"
+tmpconfig.ld_library_path = (
+    "/storage/users/wspear/bin/SPACK/omnia/spack/opt/spack/linux-icelake/"
+    "ucx-1.20.0-cnqd5pvylzmfohymp3wuh2sy5vtxohdj/lib"
+)
 #tmpconfig.spack = ["openmpi"]
 #tmpconfig.rocm = "-roctracer=/opt/rocm-5.5.0/roctracer/ -rocprofiler=/opt/rocm-5.5.0/rocprofiler/ -rocm"
 tmpconfig.url = "omnia"

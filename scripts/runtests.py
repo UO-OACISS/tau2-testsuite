@@ -505,6 +505,8 @@ def _run_platform(platform: str, cfg, html_path: pathlib.Path,
         "ssh",
         "-o", "BatchMode=yes",
         "-o", "ConnectTimeout=30",
+        "-o", "ServerAliveInterval=60",
+        "-o", "ServerAliveCountMax=5",
         cfg.url,
         "bash -l -c " + shlex.quote(inner),
     ]

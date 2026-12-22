@@ -70,6 +70,12 @@ _tau_diff_module = None
 # pass --profile-checks to runtests.py, to enable.
 _PROFILE_CHECKS = os.environ.get("TAU_PROFILE_CHECKS", "0").strip() == "1"
 
+# Consecutive SLURM pending-queue timeouts allowed before tripping the
+# circuit breaker and skipping remaining MPI tests for the rest of the run.
+_SLURM_QUEUE_TIMEOUT_LIMIT = 3
+_LAST_CMD_SLURM_QUEUE_TIMEOUT = False
+_LAST_CMD_SLURM_QUEUE_REASON = ""
+
 def printSysInfo(config):
     output("System Config")
     print(config.description)
@@ -627,6 +633,9 @@ def _force_kill_remaining(proc, pgid, seen_pids, diag_lines, stage_label="Stage 
 
 
 def system(command, timeout=720, details=True, reportError=True, reportTime=True, warningCapture=None, reapStragglers=True):
+    global _LAST_CMD_SLURM_QUEUE_TIMEOUT, _LAST_CMD_SLURM_QUEUE_REASON
+    _LAST_CMD_SLURM_QUEUE_TIMEOUT = False
+    _LAST_CMD_SLURM_QUEUE_REASON = ""
     detStart = ""
     detMid = ""
     detEnd = ""
@@ -748,6 +757,8 @@ def system(command, timeout=720, details=True, reportError=True, reportTime=True
             # Job never launched — sat in the SLURM queue for the full timeout.
             jid = slurm_info["job_id"]
             reason = slurm_info["reason"] or "Pending"
+            _LAST_CMD_SLURM_QUEUE_TIMEOUT = True
+            _LAST_CMD_SLURM_QUEUE_REASON = f"job {jid} pending: {reason}"
             timeout_label = f"SLURM Queue Timeout (job {jid} pending: {reason})"
             timeout_detail = f"in SLURM queue (job {jid} pending: {reason})"
             rc_c, out_c = _run_diag_cmd(["scancel", jid], timeout=5)
@@ -1311,6 +1322,30 @@ def filter_buildapps(buildapps, test_names, skip_tests=None,
                         _record_skip(tauconf.execArgs, t, reason, sink=record_skips)
                     continue
             kept.append(t)
+        tauconf.tests = kept
+        if tauconf.tests:
+            result.append(tauconf)
+    return result
+
+
+def skip_mpi_tests(buildapps, reason, record_skips=None):
+    """Remove all MPI tests (and MPI-only TAUConfigurations) from buildapps.
+
+    Records every skipped test in record_skips (using its canonical name) so it
+    appears in the Skipped Tests Summary table while allowing non-MPI tests to
+    build and run normally.
+    """
+    result = []
+    for tauconf in buildapps:
+        is_mpi_conf = (mpi in tauconf.arguments)
+        kept = []
+        for t in tauconf.tests:
+            if is_mpi_conf or getattr(t, "useMPI", False):
+                output(f"Skipping {_test_label(t)} in {tauconf.execArgs} ({reason})")
+                if record_skips is not None:
+                    _record_skip(tauconf.execArgs, t, reason, sink=record_skips)
+            else:
+                kept.append(t)
         tauconf.tests = kept
         if tauconf.tests:
             result.append(tauconf)
@@ -3584,6 +3619,11 @@ def checkSlurmAvailability(config, check_mpi=True, check_seq=True):
     cluster's default partition).  Uses the actual srun flags (including -n)
     with --immediate=15 so queued/starved allocations fail fast with a clear
     diagnostic instead of timing out every test.
+
+    Returns None on success.  When an mpiBefore check fails, records the error
+    via error() and returns a concise skip-reason string so the caller can skip
+    MPI tests and continue running non-MPI tests.  A failing seqBefore check
+    still aborts because even sequential tests depend on seqBefore.
     """
     slurm_cmds = []
     if check_mpi and os.path.basename(_extract_launcher(config.mpiBefore)) == "srun":
@@ -3592,7 +3632,7 @@ def checkSlurmAvailability(config, check_mpi=True, check_seq=True):
         slurm_cmds.append(("seqBefore", config.seqBefore.strip()))
 
     if not slurm_cmds:
-        return
+        return None
 
     sinfo_rc, _, _ = _run_check_cmd("which sinfo", timeout=15)
     has_sinfo = (sinfo_rc == 0)
@@ -3626,6 +3666,12 @@ def checkSlurmAvailability(config, check_mpi=True, check_seq=True):
                 diag_cmd = f"sinfo -p {shlex.quote(partition)}" if partition else "sinfo"
                 _run_check_cmd(diag_cmd, timeout=15)
                 reason = _summarize_cmd_error(out, to, 30) if (rc != 0 or to) else "all nodes down/drained/offline or partition unavailable"
+                if label == "mpiBefore" and not check_seq:
+                    error(
+                        f"SLURM sanity check failed: no usable nodes in {part_desc} "
+                        f"for {label}='{html.escape(cmd_str)}' ({reason}) — skipping MPI tests and continuing!"
+                    )
+                    return f"SLURM sanity check failed on {part_desc}: {reason}"
                 error(
                     f"SLURM sanity check failed: no usable nodes in {part_desc} "
                     f"for {label}='{html.escape(cmd_str)}' ({reason}) — aborting before building TAU!"
@@ -3644,6 +3690,12 @@ def checkSlurmAvailability(config, check_mpi=True, check_seq=True):
                 timeout=15,
             )
             reason = _summarize_cmd_error(out, to, 45)
+            if label == "mpiBefore" and not check_seq:
+                error(
+                    f"SLURM sanity check failed on {part_desc}: '{html.escape(probe_cmd)}' "
+                    f"failed (rc={rc}: {reason}) — skipping MPI tests and continuing!"
+                )
+                return f"SLURM sanity check failed on {part_desc}: {reason}"
             error(
                 f"SLURM sanity check failed on {part_desc}: '{html.escape(probe_cmd)}' "
                 f"failed (rc={rc}: {reason}) — aborting before building TAU!"
@@ -3651,6 +3703,8 @@ def checkSlurmAvailability(config, check_mpi=True, check_seq=True):
             end(-1)
 
         output(f"SLURM check passed for {label} ({part_desc}).")
+
+    return None
 
 
 def checkMpiSanity(config, buildApps):
@@ -3665,9 +3719,11 @@ def checkMpiSanity(config, buildApps):
          communicator size (catching broken PMI/PMIx singletons, fabric/OFI
          misconfigurations, missing shared libraries, or hung launchers).
 
-    Aborts immediately via error() + end(-1) before building TAU if any check
-    fails.  Skipped when no MPI or SLURM tests are scheduled (e.g. --tests
-    filtering to serial tests or minimal=True).
+    Returns buildApps unchanged on success.  When a SLURM-backed MPI check fails,
+    records the error via error() and returns buildApps with all MPI tests
+    skipped so non-MPI tests still build and run.  Non-SLURM MPI sanity failures
+    abort via error() + end(-1).  Skipped when no MPI or SLURM tests are
+    scheduled (e.g. --tests filtering to serial tests or minimal=True).
     """
     needs_mpi = bool((config.mpi or "").strip()) and any(
         (mpi in tc.arguments) or any(t.useMPI for t in tc.tests)
@@ -3680,7 +3736,7 @@ def checkMpiSanity(config, buildApps):
 
     if not needs_mpi and not seq_uses_slurm:
         output("No MPI or SLURM tests scheduled — skipping MPI/SLURM sanity check.")
-        return
+        return buildApps
 
     outputHeader("Pre-build MPI / Launcher Sanity Check")
 
@@ -3694,6 +3750,17 @@ def checkMpiSanity(config, buildApps):
         rc, out, to = _run_check_cmd(f"which {shlex.quote(launcher)}", timeout=15)
         if to or rc != 0:
             reason = _summarize_cmd_error(out, to, 15)
+            if role == "MPI launcher" and mpi_uses_slurm and not seq_uses_slurm:
+                error(
+                    f"MPI sanity check failed: {role} '{html.escape(launcher)}' "
+                    f"(from '{html.escape(raw_cmd)}') not found in PATH ({reason}) "
+                    "— skipping MPI tests and continuing!"
+                )
+                return skip_mpi_tests(
+                    buildApps,
+                    f"SLURM launcher '{launcher}' not found in PATH",
+                    record_skips=_SKIPPED_TESTS,
+                )
             error(
                 f"MPI sanity check failed: {role} '{html.escape(launcher)}' "
                 f"(from '{html.escape(raw_cmd)}') not found in PATH ({reason}) "
@@ -3703,10 +3770,14 @@ def checkMpiSanity(config, buildApps):
 
     # 2. Verify SLURM availability & immediate allocation (handles default partition too).
     if mpi_uses_slurm or seq_uses_slurm:
-        checkSlurmAvailability(config, check_mpi=mpi_uses_slurm, check_seq=seq_uses_slurm)
+        slurm_fail = checkSlurmAvailability(
+            config, check_mpi=mpi_uses_slurm, check_seq=seq_uses_slurm
+        )
+        if slurm_fail is not None:
+            return skip_mpi_tests(buildApps, slurm_fail, record_skips=_SKIPPED_TESTS)
 
     if not needs_mpi:
-        return
+        return buildApps
 
     # 3. Locate an MPI C compiler wrapper.
     candidates = _mpi_c_compiler_candidates(config)
@@ -3766,6 +3837,16 @@ def checkMpiSanity(config, buildApps):
 
         rc, out, to = _run_check_cmd(launch_cmd, timeout=60)
         if to:
+            if mpi_uses_slurm:
+                error(
+                    f"MPI sanity check failed: '{html.escape(launch_cmd)}' timed out after 60s "
+                    "— SLURM MPI launch or MPI_Barrier hung; skipping MPI tests and continuing!"
+                )
+                return skip_mpi_tests(
+                    buildApps,
+                    "SLURM MPI sanity check timed out after 60s",
+                    record_skips=_SKIPPED_TESTS,
+                )
             error(
                 f"MPI sanity check failed: '{html.escape(launch_cmd)}' timed out after 60s "
                 "— MPI launch or MPI_Barrier hung; aborting before building TAU!"
@@ -3773,6 +3854,16 @@ def checkMpiSanity(config, buildApps):
             end(-1)
         if rc != 0:
             reason = _summarize_cmd_error(out, to, 60)
+            if mpi_uses_slurm:
+                error(
+                    f"MPI sanity check failed: '{html.escape(launch_cmd)}' exited with code {rc} "
+                    f"({reason}) — skipping MPI tests and continuing!"
+                )
+                return skip_mpi_tests(
+                    buildApps,
+                    f"SLURM MPI sanity check failed (rc={rc}: {reason})",
+                    record_skips=_SKIPPED_TESTS,
+                )
             error(
                 f"MPI sanity check failed: '{html.escape(launch_cmd)}' exited with code {rc} "
                 f"({reason}) — aborting before building TAU!"
@@ -3809,6 +3900,7 @@ def checkMpiSanity(config, buildApps):
             f"MPI sanity check passed: {mpicc} + '{html.escape(config.mpiBefore.strip())}' "
             f"executed {actual_size} rank(s) cleanly."
         )
+        return buildApps
     finally:
         if started_mpi_daemon and config.mpiShutdown:
             _run_check_cmd(config.mpiShutdown, timeout=30)
@@ -4044,6 +4136,11 @@ def _is_llvm_plugin_available(tau_stub):
 
 def RunAllTests(config, buildApps):
     hasProf = True
+    mpi_uses_slurm = (
+        os.path.basename(_extract_launcher(config.mpiBefore, config.mpiCommand)) == "srun"
+    )
+    consecutive_slurm_q_timeouts = 0
+    slurm_mpi_skip_reason = ""
 #    if config.scorep == "" and ScorepConf in buildApps:
 #        buildApps.remove(ScorepConf)
 
@@ -4056,6 +4153,10 @@ def RunAllTests(config, buildApps):
             if len(tauBuild.tests)<1:
                 warning("No tests for tau configuration!")
             for tauTest in tauBuild.tests:
+                if tauTest.useMPI and slurm_mpi_skip_reason:
+                    output("Skipping " + _test_label(tauTest) + " (" + slurm_mpi_skip_reason + ")")
+                    _record_skip(tauBuild.execArgs, tauTest, slurm_mpi_skip_reason)
+                    continue
                 # Skip tests whose configRequirements don't match the active config.
                 unmet = [k for k, v in tauTest.configRequirements.items()
                          if getattr(config, k, None) != v]
@@ -4226,18 +4327,42 @@ def RunAllTests(config, buildApps):
                                                 _profile_cache_dir(),
                                                 _safe_cache_subdir(testName))))
                                 else:
-                                    collectFailureDiagnostics(
-                                        tauTest.binName,
-                                        tauTest.buildDir + "_" + tauTestBuild.name + "_" + tauExec.name + "_" + envSet.name,
-                                        test_start_time,
-                                    )
+                                    if not _LAST_CMD_SLURM_QUEUE_TIMEOUT:
+                                        collectFailureDiagnostics(
+                                            tauTest.binName,
+                                            tauTest.buildDir + "_" + tauTestBuild.name + "_" + tauExec.name + "_" + envSet.name,
+                                            test_start_time,
+                                        )
+                                tripped_slurm_circuit = False
+                                if tauTest.useMPI and mpi_uses_slurm:
+                                    if _LAST_CMD_SLURM_QUEUE_TIMEOUT:
+                                        consecutive_slurm_q_timeouts += 1
+                                        if consecutive_slurm_q_timeouts >= _SLURM_QUEUE_TIMEOUT_LIMIT:
+                                            slurm_mpi_skip_reason = (
+                                                f"SLURM queue-timeout circuit breaker tripped after "
+                                                f"{consecutive_slurm_q_timeouts} consecutive pending timeouts"
+                                                + (f" ({_LAST_CMD_SLURM_QUEUE_REASON})" if _LAST_CMD_SLURM_QUEUE_REASON else "")
+                                            )
+                                            error(
+                                                f"{slurm_mpi_skip_reason} — skipping remaining MPI tests "
+                                                "and continuing with non-MPI tests."
+                                            )
+                                            tripped_slurm_circuit = True
+                                    else:
+                                        consecutive_slurm_q_timeouts = 0
                                 for var in resolvedTestEnv:
                                     unsetEnviron(var, config)
                                 envSet.unsetTauRunEnvironment(config, resolvedEnv)
+                                if tripped_slurm_circuit:
+                                    break
+                            if tauTest.useMPI and slurm_mpi_skip_reason:
+                                break
 
                     else:
                         warning("Build Failed, skipping Execution!")
                     tauTestBuild.unsetTauOptions(config)
+                    if tauTest.useMPI and slurm_mpi_skip_reason:
+                        break
                 # After all builders are done for this test, compare profiles across
                 # instrumentation methods for each (exec, env) combination.
                 if _PROFILE_CHECKS:
@@ -4403,13 +4528,13 @@ function toggleAll(open) {
 
     if config.path != "":
         prependPath(config.path, config)
-    # TODO: Re-enable ld-library-path if turning it off has no effect.
-    # if config.ld_library_path != "":
-    #    prependVar("LD_LIBRARY_PATH", config.ld_library_path, config)
 
     system("echo $PYTHONPATH", timeout=0, reportTime=False)
 
     config.prepare()
+
+    if config.ld_library_path != "":
+        prependVar("LD_LIBRARY_PATH", config.ld_library_path, config)
 
     applyConfigEnvironment(config)
 
@@ -4460,7 +4585,7 @@ function toggleAll(open) {
         record_skips=_SKIPPED_TESTS,
     )
 
-    checkMpiSanity(config, buildApps)
+    buildApps = checkMpiSanity(config, buildApps)
     checkPythonSanity(config, buildApps)
 
     systemq("rm -rf " + TAU_ROOT + "/" + config.arch)
@@ -4469,7 +4594,11 @@ function toggleAll(open) {
 
     #############
 
-    if config.mpiStartup != "":
+    _has_mpi_tests = any(
+        (mpi in tc.arguments) or any(t.useMPI for t in tc.tests)
+        for tc in buildApps
+    )
+    if config.mpiStartup != "" and _has_mpi_tests:
         system(config.mpiStartup, reapStragglers=False)
 
     RunAllTests(config, buildApps)
@@ -4487,7 +4616,7 @@ function toggleAll(open) {
         outputHeader("Skipped Tests Summary")
         print(format_skipped_tests_html(_SKIPPED_TESTS))
 
-    if config.mpiShutdown != "":
+    if config.mpiShutdown != "" and _has_mpi_tests:
         system(config.mpiShutdown)
 
     end(0)
