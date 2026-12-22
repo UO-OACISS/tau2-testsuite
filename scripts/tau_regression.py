@@ -4304,6 +4304,14 @@ if __name__ == "__main__":
     os.environ["TAU_ROOT"] = TAU_ROOT
     os.environ["TEST_ROOT"] = TEST_ROOT
 
+    # Prevent Debian/Ubuntu bash (compiled with SSH_SOURCE_BASHRC) from
+    # re-sourcing ~/.bashrc on every non-interactive `bash -c` subshell when
+    # invoked via `ssh ... "bash -l -c 'python3 tau_regression.py'"` (SHLVL<2),
+    # which would otherwise re-load default modules and prepend PATH over our
+    # configured environment.
+    os.environ.pop("SSH_CLIENT", None)
+    os.environ.pop("SSH2_CLIENT", None)
+
     now = datetime.datetime.now()
     config.regressionDate = now.strftime("%D")
     config.regressionTime = now.strftime("%T")

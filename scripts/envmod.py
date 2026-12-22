@@ -73,6 +73,7 @@ _EXCLUSIVE_FAMILIES = (
         ('craype-network-',),
         ('cray-mpich',),
         ('gcc/', 'gcc-native/', 'gcc-native'),
+        ('cuda/',),
 )
 
 
