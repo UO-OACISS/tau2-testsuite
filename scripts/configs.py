@@ -42,6 +42,7 @@ class Configuration:
         self.cuda = ""
         self.cupti = ""
         self.metrics = "PAPI_L1_DCM:PAPI_TOT_INS:PAPI_TOT_CYC:PAPI_BR_INS:PAPI_BR_MSP"
+        self.multiplex_metrics = ""
         self.cudametrics = ""
         self.cudatestdir = ""
         self.rocm = ""
@@ -452,6 +453,14 @@ tmpconfig.baseConfig = "-c++=CC -cc=cc -pdt_c++=g++"
 #tmpconfig.f90 = "-fortran=ftn" #nvfortran"
 tmpconfig.pdt_config = " -GNU "
 tmpconfig.papi = "-papi=/home/users/wspear/bin/rhel8-x86_64/papi-git"
+# Partition 'greece' spans gilgamesh (AMD EPYC 7413, Zen 3) and illyad
+# (AMD EPYC 7402, Zen 2). Zen 2 lacks PAPI_L1_DCM, so use non-derived
+# presets supported on both nodes (5 native counters / 7 multiplexed).
+tmpconfig.metrics = "PAPI_L2_DCM:PAPI_TOT_INS:PAPI_TOT_CYC:PAPI_BR_INS:PAPI_BR_MSP"
+tmpconfig.multiplex_metrics = (
+    "PAPI_L1_DCA:PAPI_L2_DCM:PAPI_L2_DCR:"
+    "PAPI_TOT_INS:PAPI_TOT_CYC:PAPI_BR_INS:PAPI_BR_MSP"
+)
 #tmpconfig.libunwind = "-unwind=download"
 tmpconfig.mpiBefore = "srun -p greece  -n 4"
 tmpconfig.mpiCommand = "srun"

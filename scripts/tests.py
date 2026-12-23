@@ -87,6 +87,9 @@ class TauEnv:
         # Optional explicit TAU_METRICS override (legacy alias; prefer setting
         # self.environment["TAU_METRICS"] directly, which resolveFor() honors).
         self.metricsOverride = ""
+        # Set useMultiplexMetrics=True on multiplexed PAPI envs so platforms
+        # with heterogeneous nodes can override TAU_METRICS via config.multiplex_metrics.
+        self.useMultiplexMetrics = False
         # Optional extra CLI arguments appended to the test binary for this env.
         self.extraArgs = ""
 
@@ -113,9 +116,13 @@ class TauEnv:
         platform has PAPI configured).
         """
         env = dict(self.environment)
-        # Metrics: preserve explicit settings verbatim; fill platform default only when omitted.
+        # Metrics: preserve explicit settings verbatim (allowing per-platform
+        # multiplex_metrics override for multiplexed envs); fill platform default
+        # only when omitted.
         if self.metricsOverride:
             env["TAU_METRICS"] = self.metricsOverride
+        elif self.useMultiplexMetrics and getattr(config, "multiplex_metrics", ""):
+            env["TAU_METRICS"] = "TIME:" + config.multiplex_metrics
         elif not env.get("TAU_METRICS"):
             if tauExec.gpu and config.cuda != "":
                 env["TAU_METRICS"] = (
@@ -228,6 +235,7 @@ papiEnv.environment["TAU_METRICS"] = "time:PAPI_L1_DCM"
 # hardware register limits on AMD Zen 3/4 and Intel Westmere/Skylake CPUs).
 papiMultiplexEnv = TauEnv("papiMultiplexEnv")
 papiMultiplexEnv.requiresPAPI = True
+papiMultiplexEnv.useMultiplexMetrics = True
 papiMultiplexEnv.environment["TAU_PAPI_MULTIPLEXING"] = "1"
 papiMultiplexEnv.environment["TAU_TRACE"] = "0"
 papiMultiplexEnv.environment["TAU_METRICS"] = (
