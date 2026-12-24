@@ -8,6 +8,8 @@ use runtests_bootstrap.sh to invoke this from cron.
 Requirements: Python 3.9+, rsync, ssh, scp, git on the controlling host.
 """
 
+from __future__ import annotations
+
 import sys
 import os
 import re
@@ -469,10 +471,12 @@ def _build_remote_cmd(platform: str, cfg, profile_checks: bool = False,
             f"rsync --delete -az -q "
             f"{REPO_NAME}/scripts {REPO_NAME}/programs {REPO_NAME}/tau2 {dest}"
         ),
-        # Smart PDT: rsync only when git HEAD differs, otherwise mark as skip-rebuild
+        # Smart PDT: rsync and rebuild when missing, incomplete (no libpdb.a),
+        # or git HEAD differs; otherwise mark as skip-rebuild
         (
             f"if [[ ! -d {dest}/pdtoolkit ]]"
             f" || [[ ! -f {dest}/pdtoolkit/include/pdbAll.h ]]"
+            f" || [[ ! -f {dest}/pdtoolkit/{cfg.arch}/lib/libpdb.a ]]"
             f" || [[ \"$(git -C $HOME/TAU_REGRESSION/{REPO_NAME}/pdtoolkit"
             f" rev-parse HEAD 2>/dev/null)\""
             f" != \"$(git -C {dest}/pdtoolkit rev-parse HEAD 2>/dev/null)\" ]]"

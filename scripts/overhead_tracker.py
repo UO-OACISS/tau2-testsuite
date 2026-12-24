@@ -19,6 +19,8 @@ Flow:
      and email summary, and appends clean runs to the history file.
 """
 
+from __future__ import annotations
+
 import datetime
 import html as _html
 import json

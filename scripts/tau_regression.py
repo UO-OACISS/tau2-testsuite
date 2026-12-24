@@ -1353,7 +1353,12 @@ def skip_mpi_tests(buildapps, reason, record_skips=None):
 
 
 def batchBuildTAU(config, testmap):
-    if config.build_pdt == True and not os.path.isfile(TAU_ROOT+"/../pdtoolkit/no-build"):
+    pdt_dir = os.path.join(TAU_ROOT, "..", "pdtoolkit")
+    pdt_no_build = os.path.join(pdt_dir, "no-build")
+    pdt_lib = os.path.join(pdt_dir, config.arch, "lib", "libpdb.a")
+    if config.build_pdt == True and (
+        not os.path.isfile(pdt_no_build) or not os.path.isfile(pdt_lib)
+    ):
         output("Building pdtoolkit")
         cdres = chdir(TAU_ROOT+"/../pdtoolkit")
         if(cdres != 0):
