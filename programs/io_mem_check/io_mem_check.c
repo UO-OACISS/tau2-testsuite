@@ -61,6 +61,42 @@
 
 static volatile unsigned long g_sink = 0;
 static void *volatile g_leaked_ptr = NULL;
+static volatile unsigned long g_exit_handler_calls = 0;
+
+static void noop_atexit_handler(void) {
+    g_exit_handler_calls++;
+}
+
+#if defined(__GLIBC__) && !defined(PDT_PARSER)
+extern int on_exit(void (*func)(int, void *), void *arg);
+static void noop_on_exit_handler(int status, void *arg) {
+    (void)status;
+    (void)arg;
+    g_exit_handler_calls++;
+}
+#endif
+
+/* Register >32 exit handlers before the first user allocation so glibc's
+ * __new_exitfn() must grow its 32-entry exit_function_list via calloc()
+ * while holding __exit_funcs_lock.  Verifies both deadlock freedom and
+ * zero false-positive leak reports on libc's internal exit chunks. */
+static NOINLINE int test_exit_handler_registration(void) {
+    int i;
+
+    for (i = 0; i < 40; i++) {
+        if (atexit(noop_atexit_handler) != 0) {
+            fprintf(stderr, "atexit registration %d failed\n", i);
+            return 55;
+        }
+#if defined(__GLIBC__) && !defined(PDT_PARSER)
+        if (on_exit(noop_on_exit_handler, NULL) != 0) {
+            fprintf(stderr, "on_exit registration %d failed\n", i);
+            return 56;
+        }
+#endif
+    }
+    return 0;
+}
 
 /* Route allocator calls through external-linkage volatile function pointers so
  * aggressive optimizers (LLVM icx/amdclang, NVHPC nvc) cannot devirtualize
@@ -375,6 +411,11 @@ int main(int argc, char **argv) {
         if (strcmp(argv[i], "--leak") == 0) {
             do_leak = 1;
         }
+    }
+
+    rc = test_exit_handler_registration();
+    if (rc != 0) {
+        return rc;
     }
 
 #ifdef USE_PTHREADS

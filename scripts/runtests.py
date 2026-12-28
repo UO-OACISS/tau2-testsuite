@@ -91,14 +91,23 @@ def ensure_ssh_agent() -> None:
     """
     sock = os.environ.get("SSH_AUTH_SOCK", "")
     if sock and pathlib.Path(sock).exists():
-        # Agent already live — nothing to do.
-        return
+        # Verify the agent actually holds at least one identity; an empty
+        # gpg-agent socket would otherwise shadow a populated keychain agent.
+        probe = subprocess.run(
+            ["ssh-add", "-l"],
+            capture_output=True,
+            text=True,
+        )
+        if probe.returncode == 0:
+            return
 
+    kc_env = {k: v for k, v in os.environ.items() if k != "SSH_AUTH_SOCK"}
     r = subprocess.run(
         ["keychain", "-q", "--noask", "--agents", "ssh",
          "--eval"] + KEYCHAIN_KEYS,
         capture_output=True,
         text=True,
+        env=kc_env,
     )
     if r.returncode != 0:
         print("WARNING: keychain failed — SSH operations may ask for passwords.",
@@ -201,13 +210,29 @@ def update_source() -> bool:
                     f"Aborting — no tests were run."
                 )
                 return False
-        r = subprocess.run(["git", "-C", str(path), "pull"])
-        if r.returncode != 0:
-            log_error(
-                f"FATAL: git pull failed for {name}. "
-                f"Source may be stale — aborting to avoid running outdated tests."
+        # Only pull when the checked-out branch tracks an upstream remote;
+        # local-only feature branches (e.g. --tau-branch memlock) are tested
+        # as-is without failing on missing tracking info or altering commits.
+        up = subprocess.run(
+            ["git", "-C", str(path), "rev-parse", "--abbrev-ref",
+             "--symbolic-full-name", "@{u}"],
+            capture_output=True,
+            text=True,
+        )
+        if up.returncode != 0:
+            print(
+                f"  {name}: branch has no upstream tracking branch — "
+                "skipping git pull (using local commits as-is).",
+                flush=True,
             )
-            return False
+        else:
+            r = subprocess.run(["git", "-C", str(path), "pull"])
+            if r.returncode != 0:
+                log_error(
+                    f"FATAL: git pull failed for {name}. "
+                    f"Source may be stale — aborting to avoid running outdated tests."
+                )
+                return False
 
         # === Automatically update any submodules if they exist ===
         print(f"  Syncing submodules for {name} …", flush=True)
