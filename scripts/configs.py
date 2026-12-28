@@ -89,6 +89,10 @@ class Configuration:
         self.cuda_pc_sampling = False
         self.test_no_pdt = False
         self.use_mpi_f08 = True
+        self.use_dyninst = False
+        self.dyninst = ""
+        self.dyninst_lib_path = ""
+        self.dyninst_rt_lib = ""
         # Optional per-platform test skip map: {<test_name_or_buildDir>: "<reason>"}.
         # Matches either TestApp.name (e.g. "io_mem_check_serial", "ebs_stress_mpi")
         # or TestApp.buildDir (e.g. "gpu/cuda/cuda_streaming", "ebs_stress").
@@ -279,6 +283,18 @@ yu.url = "yu"
 yu.remoteHome = "/home/wspear"
 yu.use_libpython = True
 yu.test_no_pdt = True
+yu.use_dyninst = True
+_yu_dyn_root = "/home/wspear/bin/tau2dyninsttest/tau2/x86_64"
+yu.dyninst = (
+    f"-dyninst={_yu_dyn_root}/dyninst-13.0.0 "
+    f"-boost={_yu_dyn_root}/boost_1_79_0 "
+    f"-tbb={_yu_dyn_root}/intel-tbb-2021.9"
+)
+yu.dyninst_lib_path = (
+    f"{_yu_dyn_root}/dyninst-13.0.0/lib:"
+    f"{_yu_dyn_root}/intel-tbb-2021.9/install/lib:"
+    f"{_yu_dyn_root}/boost_1_79_0/lib"
+)
 
 miniyu = Configuration("miniyu", "x86_64")
 miniyu.baseConfig = ""

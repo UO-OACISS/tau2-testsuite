@@ -1459,6 +1459,11 @@ def batchBuildTAU(config, testmap):
         if(python in tauconf.arguments and config.python != ""):
             options += " " + config.python
 
+        if(dyninst in tauconf.arguments):
+            if(not getattr(config, "use_dyninst", False) or getattr(config, "dyninst", "") == ""):
+                continue
+            options += " " + config.dyninst
+
         result = buildTAU(config, options)
         if(result == 0):
             f = open(TAU_ROOT + "/.active_stub", "r")
@@ -4550,6 +4555,15 @@ def RunAllTests(config, buildApps):
                                 outputHeader("Running " + tauTest.buildDir + "(" + tauTestBuild.name + ") with:" + envSet.name + ", " + tauExec.name + ", " + tauBuild.execArgs)
                                 envSet.setTauRunEnvironment(config, resolvedEnv)
                                 resolvedTestEnv = resolveTestEnvironment(tauTest)
+                                if dyninst in tauBuild.arguments:
+                                    if getattr(config, "dyninst_lib_path", ""):
+                                        resolvedTestEnv.setdefault(
+                                            "TAU_DYNINST_LIB_PATH", config.dyninst_lib_path
+                                        )
+                                    if getattr(config, "dyninst_rt_lib", ""):
+                                        resolvedTestEnv.setdefault(
+                                            "DYNINSTAPI_RT_LIB", config.dyninst_rt_lib
+                                        )
                                 for var, val in resolvedTestEnv.items():
                                     setEnviron(var, val, config)
                                 FullClean()
@@ -4672,6 +4686,11 @@ def RunAllTests(config, buildApps):
                                             py_verify, use_xml=useXml
                                         )
                                         _report_check_result(ok_py, sum_py, fail_py, warn_py, testName)
+                                    if getattr(tauTest, "dyninstVerify", False):
+                                        ok_d, sum_d, fail_d, warn_d = correctness_checks.validate_dyninst_profiles(
+                                            use_xml=useXml
+                                        )
+                                        _report_check_result(ok_d, sum_d, fail_d, warn_d, testName)
                                     ok_rf, sum_rf, fail_rf, warn_rf = correctness_checks.validate_runtime_feature_env(
                                         envSet.name, resolved_env=resolvedEnv, use_xml=useXml
                                     )
@@ -4938,6 +4957,8 @@ function toggleAll(open) {
         python=config.python,
         mpi_opt=config.mpi,
         test_no_pdt=getattr(config, "test_no_pdt", False),
+        use_dyninst=getattr(config, "use_dyninst", False),
+        dyninst_opt=getattr(config, "dyninst", ""),
     )
 
     buildApps = filter_buildapps(

@@ -14,6 +14,7 @@ openmp = "openmp"
 rocm = "rocm"
 python = "python"
 no_pdt = "no_pdt"
+dyninst = "dyninst"
 TAU_DYNAMIC_TOK_PREFIX = "@@TAU_MAKEFILE:"
 TAU_DYNAMIC_TOK_SUFFIX = "@@"
 TAU_PYTHON_BINDINGS_DIR = TAU_DYNAMIC_TOK_PREFIX + "BINDINGS_DIR" + TAU_DYNAMIC_TOK_SUFFIX
@@ -611,6 +612,7 @@ class TestApp:
         self.phaseVerify = False
         self.openmpVerify = False
         self.pythonVerify = ""
+        self.dyninstVerify = False
         self.traceExpectedFuncs = []
 
     def matches(self, selector):
@@ -911,6 +913,19 @@ throttleCheck.timeout = 60
 throttleCheck.expectedStdout = "THROTTLE_CHECK_OK"
 throttleCheck.throttleVerify = True
 
+# Deterministic Dyninst binary rewriting (tau_run / TauHooks.cpp) test
+dyninstCheck = TestApp("dyninst_check", "./run_dyninst.sh", tauExample=False, name="dyninst_check")
+dyninstCheck.rootDir = "programs"
+dyninstCheck.buildCommand = "make clean; make"
+dyninstCheck.useTauComp = False
+dyninstCheck.tauBuilders = [DefaultTauBuild]
+dyninstCheck.tauExec = [noExec]
+dyninstCheck.tauEnv = [smokeEnv]
+dyninstCheck.configRequirements = {"use_dyninst": True}
+dyninstCheck.timeout = 120
+dyninstCheck.expectedStdout = "DYNINST_CHECK_OK"
+dyninstCheck.dyninstVerify = True
+
 # Deterministic GPU activity, memcpy, annotation, and PC sampling accuracy tests
 gpuCheckCuda = TestApp("gpu_check/cuda", "./gpu_check_cuda", tauExample=False, name="gpu_check_cuda")
 gpuCheckCuda.rootDir = "programs"
@@ -1147,12 +1162,15 @@ PThreadConf = TAUConfiguration([pthread], "SERIAL,PTHREAD", [
 PythonConf = TAUConfiguration([python], "SERIAL,PYTHON",
                               [pythonAutoTest, pythonManualTest, pythonTauPythonTest])
 
+DyninstConf = TAUConfiguration([dyninst], "SERIAL,DYNINST", [dyninstCheck])
+
 #ScorepConf = TAUConfiguration([scorep], "SCOREP,SERIAL", [minimalHello])
 
 
 
 def build_app_list(useOpenMPOMPT=True, cuda="", rocm="", level_zero="",
-                   minimal=False, python="", mpi_opt="", test_no_pdt=False):
+                   minimal=False, python="", mpi_opt="", test_no_pdt=False,
+                   use_dyninst=False, dyninst_opt=""):
     apps = [SerConf, PhaseConf, PThreadConf, OpariConf, MPIConf, OpariMPIConf]
     if test_no_pdt:
         apps.append(NoPdtConf)
@@ -1168,6 +1186,8 @@ def build_app_list(useOpenMPOMPT=True, cuda="", rocm="", level_zero="",
         apps.append(oneAPIConf)
     if python:
         apps.append(PythonConf)
+    if use_dyninst and dyninst_opt:
+        apps.append(DyninstConf)
     if minimal:
         apps = [MinimalSerConf]
     return apps

@@ -1813,6 +1813,78 @@ def validate_python_profiles(test_name_key, use_xml=False):
     )
 
 
+def validate_dyninst_profiles(use_xml=False):
+    """Verify tau_run binary rewriting (programs/dyninst_check/) recorded exact call counts."""
+    failures = []
+    warnings = []
+    if use_xml:
+        return True, "Dyninst check skipped for merged XML", failures, warnings
+
+    candidates = _find_time_or_default_profiles()
+    if not candidates:
+        return False, "", ["Dyninst profile check failed: no profile files found"], warnings
+
+    prof0 = next((pf for pf in candidates if _rank_ctx_thr(pf) == (0, 0, 0)), candidates[0])
+    try:
+        timers, _ues = parse_profile_full(prof0)
+    except OSError as exc:
+        return False, "", [f"Dyninst profile check failed: unreadable {prof0}: {exc}"], warnings
+
+    flat = [t for t in timers if t["flat"]]
+
+    def _find_exact_or_sub(name_token):
+        matches = [t for t in flat if re.search(rf"\b{re.escape(name_token)}\b", t["name"])]
+        if not matches:
+            return None
+        return {
+            "name": matches[0]["name"],
+            "calls": sum(t["calls"] for t in matches),
+            "excl": sum(t["excl"] for t in matches),
+            "incl": sum(t["incl"] for t in matches),
+        }
+
+    expected_counts = [
+        ("dyninst_leaf_work", 14, True),
+        ("dyninst_outer_work", 2, False),
+        ("dyninst_helper_work", 3, True),
+        ("main", 1, False),
+    ]
+    found = {}
+    for sym, exp_calls, require_excl_pos in expected_counts:
+        row = _find_exact_or_sub(sym)
+        if row is None:
+            failures.append(f"Dyninst profile ({prof0}) missing expected function '{sym}'")
+            continue
+        found[sym] = row
+        got_calls = int(round(row["calls"]))
+        if got_calls != exp_calls:
+            failures.append(
+                f"Dyninst profile ({prof0}) '{sym}' calls={got_calls} (expected {exp_calls})"
+            )
+        if require_excl_pos and row["excl"] <= 0.0:
+            failures.append(
+                f"Dyninst profile ({prof0}) '{sym}' Excl={row['excl']} (expected > 0)"
+            )
+        if row["incl"] <= 0.0:
+            failures.append(
+                f"Dyninst profile ({prof0}) '{sym}' Incl={row['incl']} (expected > 0)"
+            )
+
+    if "dyninst_outer_work" in found and "dyninst_leaf_work" in found:
+        if found["dyninst_outer_work"]["incl"] + 1.0 < found["dyninst_leaf_work"]["incl"]:
+            failures.append(
+                f"Dyninst profile ({prof0}) Incl(dyninst_outer_work)="
+                f"{found['dyninst_outer_work']['incl']:.4g} < "
+                f"Incl(dyninst_leaf_work)={found['dyninst_leaf_work']['incl']:.4g}"
+            )
+
+    summary = (
+        f"Dyninst binary-rewriting check OK ({os.path.basename(prof0)}): "
+        f"dyninst_leaf_work=14x, dyninst_outer_work=2x, dyninst_helper_work=3x, main=1x"
+    )
+    return len(failures) == 0, summary, failures, warnings
+
+
 def validate_runtime_feature_env(env_name, resolved_env=None, use_xml=False):
     """Verify targeted runtime feature environments actually produced their outputs."""
     failures = []
