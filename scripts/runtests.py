@@ -539,21 +539,50 @@ def _host_staging_lock(url: str, remote_home: str, run_tag: str = ""):
 
 # ── Local-to-remote copy ───────────────────────────────────────────────────────
 
+# Controller-only paths anchored at REPO_ROOT that remote workers never read.
+# Leading '/' is critical so '/.git/' excludes the top-level tau2-testsuite
+# git dir (~2.7 GB) while preserving tau2/.git/ and pdtoolkit/.git/ (used by
+# remote smart-PDT HEAD checks and tau_regression.py git metadata).
+_RSYNC_EXCLUDES: tuple[str, ...] = (
+    "/.git/",
+    "/results/",
+    "/overhead_history/",
+    "/tau2.bak/",
+    "/tau2broke/",
+    "/.vscode/",
+    "/fixed-issues/",
+)
+
+
 def _staging_repo_name(run_tag: str = "") -> str:
     return f"{REPO_NAME}-{run_tag}" if run_tag else REPO_NAME
 
 
-def _rsync_to(src: str, url: str, remote_home: str, run_tag: str = "") -> None:
+def _build_rsync_cmd(src: str, dest: str, run_tag: str = "") -> list[str]:
+    """Build the controller->remote rsync command with anchored excludes and optional --link-dest."""
+    rsync_src = src.rstrip("/") + "/"
+    cmd = ["rsync", "-k", "--delete", "--delete-excluded", "-az", "-q"]
+    for pattern in _RSYNC_EXCLUDES:
+        cmd.append(f"--exclude={pattern}")
     if run_tag:
-        stage_name = _staging_repo_name(run_tag)
-        dest = f"{url}:{remote_home}/TAU_REGRESSION/{stage_name}/"
-        rsync_src = src.rstrip("/") + "/"
-    else:
-        dest = f"{url}:{remote_home}/TAU_REGRESSION"
-        rsync_src = src
+        # Hard-link unchanged files (e.g. pdtoolkit/, tau2/) against the base
+        # untagged staging tree on the remote host to avoid re-uploading GBs.
+        # Safe without --inplace: rsync writes temp files and atomically renames,
+        # and remote workers only read from staging.  If ../<REPO_NAME> does not
+        # exist yet on a fresh host, rsync logs a non-fatal notice (silenced by -q)
+        # and still exits 0.
+        cmd.append(f"--link-dest=../{REPO_NAME}")
+    cmd.extend([rsync_src, dest])
+    return cmd
+
+
+def _rsync_to(src: str, url: str, remote_home: str, run_tag: str = "") -> None:
+    stage_name = _staging_repo_name(run_tag)
+    dest = f"{url}:{remote_home}/TAU_REGRESSION/{stage_name}/"
+    cmd = _build_rsync_cmd(src, dest, run_tag=run_tag)
     print(f"  rsync → {dest}", flush=True)
     with _host_staging_lock(url, remote_home, run_tag=run_tag):
-        r = subprocess.run(["rsync", "-k", "--delete", "-az", "-q", rsync_src, dest])
+        r = subprocess.run(cmd)
     if r.returncode != 0:
         log_error(f"rsync to {url} failed (rc={r.returncode})")
 
