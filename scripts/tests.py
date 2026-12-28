@@ -90,6 +90,10 @@ class TauEnv:
         # Set useMultiplexMetrics=True on multiplexed PAPI envs so platforms
         # with heterogeneous nodes can override TAU_METRICS via config.multiplex_metrics.
         self.useMultiplexMetrics = False
+        # Set usePapiFpMetric=True for auto-gated FP preset check (PAPI_DP_OPS / PAPI_FP_OPS).
+        self.usePapiFpMetric = False
+        # Set noPcSampling=True to skip this env when a PC-sampling tauExec is active.
+        self.noPcSampling = False
         # Optional extra CLI arguments appended to the test binary for this env.
         self.extraArgs = ""
 
@@ -182,6 +186,7 @@ callsiteEnv.environment["TAU_TRACE"] = "0"
 heapHeadroomEnv = TauEnv("heapHeadroomEnv")
 heapHeadroomEnv.noExecOnly = True
 heapHeadroomEnv.environment["TAU_TRACK_HEAP"] = "1"
+heapHeadroomEnv.environment["TAU_TRACK_MEMORY_FOOTPRINT"] = "1"
 heapHeadroomEnv.environment["TAU_TRACK_HEADROOM"] = "1"
 heapHeadroomEnv.environment["TAU_TRACE"] = "0"
 
@@ -242,6 +247,75 @@ papiMultiplexEnv.environment["TAU_METRICS"] = (
     "TIME:PAPI_L1_DCM:PAPI_L2_DCM:PAPI_L2_DCR:"
     "PAPI_TOT_INS:PAPI_TOT_CYC:PAPI_BR_INS:PAPI_BR_MSP"
 )
+
+# Deterministic PAPI counter accuracy check environments for programs/papi_check/.
+# TAU_METRICS is omitted on papiCheckEnv so resolveFor() supplies the platform's
+# native PAPI counter set.
+papiCheckEnv = TauEnv("papiCheckEnv")
+papiCheckEnv.requiresPAPI = True
+papiCheckEnv.environment = {
+    "TAU_PROFILE": "1",
+    "TAU_TRACE": "0",
+    "TAU_CALLPATH": "0",
+    "TAU_THROTTLE": "0",
+    "TAU_COMM_MATRIX": "0",
+    "TAU_TRACK_MESSAGE": "0",
+    "TAU_TRACK_IO_PARAMS": "0",
+}
+
+papiFpEnv = TauEnv("papiFpEnv")
+papiFpEnv.requiresPAPI = True
+papiFpEnv.noExecOnly = True
+papiFpEnv.usePapiFpMetric = True
+papiFpEnv.environment = dict(papiCheckEnv.environment)
+
+# Multiplexed PAPI accuracy check: runs papi_check_serial with --multiplex so
+# each kernel spans enough kernel perf_event mux rotation intervals (~25-100ms).
+papiCheckMultiplexEnv = TauEnv("papiCheckMultiplexEnv")
+papiCheckMultiplexEnv.requiresPAPI = True
+papiCheckMultiplexEnv.useMultiplexMetrics = True
+papiCheckMultiplexEnv.extraArgs = "--multiplex"
+papiCheckMultiplexEnv.environment = dict(papiMultiplexEnv.environment)
+papiCheckMultiplexEnv.environment["TAU_THROTTLE"] = "0"
+papiCheckMultiplexEnv.environment["TAU_CALLPATH"] = "0"
+
+# Selective instrumentation check environments for programs/select_check/.
+selectCompileEnv = TauEnv("selectCompileEnv")
+selectCompileEnv.noExecOnly = True
+selectCompileEnv.environment = {
+    "TAU_PROFILE": "1",
+    "TAU_TRACE": "0",
+    "TAU_CALLPATH": "0",
+    "TAU_THROTTLE": "0",
+    "TAU_COMM_MATRIX": "0",
+    "TAU_TRACK_MESSAGE": "0",
+    "TAU_TRACK_IO_PARAMS": "0",
+    "TAU_METRICS": "TIME",
+}
+
+selectRuntimeEnv = TauEnv("selectRuntimeEnv")
+selectRuntimeEnv.noExecOnly = True
+selectRuntimeEnv.requiredPluginFile = "libTAU-filter-plugin.so"
+selectRuntimeEnv.environment = dict(selectCompileEnv.environment)
+selectRuntimeEnv.environment["TAU_SELECT_FILE"] = "select.tau"
+
+# Minimal non-profiling environment for standalone TAU unit-test scripts (e.g.
+# examples/selective_instrumentation/run_all.sh).
+unitScriptEnv = TauEnv("unitScriptEnv")
+unitScriptEnv.noExecOnly = True
+unitScriptEnv.environment = {
+    "TAU_PROFILE": "0",
+    "TAU_TRACE": "0",
+    "TAU_METRICS": "TIME",
+}
+
+# CUDA Unified Memory tracking environment for programs/gpu_check/cuda/.
+gpuUmEnv = TauEnv("gpuUmEnv")
+gpuUmEnv.noPcSampling = True
+gpuUmEnv.extraArgs = "--um"
+gpuUmEnv.environment = dict(defaultEnv.environment)
+gpuUmEnv.environment["TAU_TRACE"] = "0"
+gpuUmEnv.environment["TAU_TRACK_UNIFIED_MEMORY"] = "1"
 
 otf2Env = TauEnv("otf2Env")
 otf2Env.environment["TAU_TRACE_FORMAT"] = "OTF2"
@@ -387,6 +461,8 @@ class TauExec:
         self.gpu = False
         self.gomp = False
         self.requiresCudaPcSampling = False
+        self.isGpuPcSampling = False
+        self.gpuBackend = ""
 
     def tauExecCommands(self, libString, sharedBuild=True):
         if self.useTauExec == False:
@@ -459,20 +535,27 @@ ebsExec.useEBS = True
 cuptiExec = TauExec(" -cupti", "cuptiExec") #-syscall
 cuptiExec.useTauExec = True
 cuptiExec.gpu = True
+cuptiExec.gpuBackend = "cuda"
 
 cuptiPcExec = TauExec(" -cupti_pc", "cuptiPcExec")
 cuptiPcExec.useTauExec = True
 cuptiPcExec.gpu = True
 cuptiPcExec.requiresCudaPcSampling = True
+cuptiPcExec.isGpuPcSampling = True
+cuptiPcExec.gpuBackend = "cuda"
 
 rocmActivityExec = TauExec(" -rocm", "rocmActivityExec")
 rocmActivityExec.useTauExec = True
+rocmActivityExec.gpuBackend = "rocm"
 
 rocmExec = TauExec(" -rocm_pc", "rocmExec") #-syscall
 rocmExec.useTauExec = True
+rocmExec.isGpuPcSampling = True
+rocmExec.gpuBackend = "rocm"
 
 oneAPIExec = TauExec(" -l0", "oneAPIExec") #-syscall
 oneAPIExec.useTauExec = True
+oneAPIExec.gpuBackend = "l0"
 
 class TestApp:
     def __init__(self, buildDir, binName, tauExample=False, name=""):
@@ -509,11 +592,26 @@ class TestApp:
         self.stubRequirements = []
         # Per-invocation execution timeout in seconds (default 180s).
         self.timeout = 180
+        # Set expectProfile=False for standalone unit-test harnesses (e.g.
+        # examples/selective_instrumentation/run_all.sh) that do not emit TAU
+        # profile.* files.
+        self.expectProfile = True
         # Optional post-run checks: expected stdout substring, EBS sample verification,
-        # and deterministic I/O + memory accuracy verification ("serial" or "pthread").
+        # and deterministic measurement correctness validators.
         self.expectedStdout = ""
         self.requireSamples = False
         self.ioMemVerify = ""
+        self.papiVerify = ""
+        self.gpuVerify = ""
+        self.requireGpuPcSamples = False
+        self.gpuMultiRankVerify = ""
+        self.mpiMsgVerify = False
+        self.selectVerify = False
+        self.throttleVerify = False
+        self.phaseVerify = False
+        self.openmpVerify = False
+        self.pythonVerify = ""
+        self.traceExpectedFuncs = []
 
     def matches(self, selector):
         """Return True if selector matches this test's canonical name or buildDir."""
@@ -549,6 +647,7 @@ oneAPITest.expectedStdout = "Complex multiplication successfully run on the devi
 
 phaseTestCpp = TestApp("phase/c++", "./simple")
 phaseTestCpp.expectedStdout = "Iteration 4"
+phaseTestCpp.phaseVerify = True
 pthreadTestCpp = TestApp("threads_clean", "./hello", tauExample=True)
 # pthreadTestCpp.tauExec.remove(ioMemExec)
 # pthreadTestCpp.tauExec.remove(ioMemEbsExec)
@@ -563,6 +662,7 @@ minimalHello.tauEnv = list(minimalHello.tauEnv) + [
     heapHeadroomEnv, ebsUnwindEnv, memLeakEnv, throttleEnv,
 ]
 minimalHello.expectedStdout = "Using quicksort,"
+minimalHello.traceExpectedFuncs = ["main"]
 
 minimalHelloNoPdt = TestApp("instrument_clean", "./simple", tauExample=True, name="instrument_clean_no_pdt")
 minimalHelloNoPdt.useTauComp = True
@@ -585,8 +685,10 @@ mpiModernTest.useMPI = True
 mpiModernTest.useTauComp = True
 mpiModernTest.tauBuilders = [DefaultTauBuild, CompInstTauBuild]
 mpiModernTest.tauExec = [noExec]
-mpiModernTest.tauEnv = [defaultEnv, mergedEnv, otf2Env, mpitPvarEnv]
+mpiModernTest.tauEnv = [defaultEnv, mergedEnv, otf2Env, perfettoEnv, mpitPvarEnv]
 mpiModernTest.expectedStdout = "MPI_MODERN_OK"
+mpiModernTest.mpiMsgVerify = True
+mpiModernTest.traceExpectedFuncs = ["main", "MPI_Send", "MPI_Recv", "MPI_Allreduce"]
 
 mpiF08Test = TestApp("mpi_f08", "./mpi_f08_test", tauExample=False)
 mpiF08Test.rootDir = "programs"
@@ -735,6 +837,116 @@ ioMemCheckPthread.timeout = 60
 ioMemCheckPthread.expectedStdout = "IO_MEM_CHECK_OK"
 ioMemCheckPthread.ioMemVerify = "pthread"
 
+ioMemCheckCpp = TestApp("io_mem_check", "./io_mem_check_cpp", tauExample=False, name="io_mem_check_cpp")
+ioMemCheckCpp.rootDir = "programs"
+ioMemCheckCpp.buildCommand = "make clean; make cpp"
+ioMemCheckCpp.useTauComp = True
+ioMemCheckCpp.tauBuilders = [DefaultTauBuild]
+ioMemCheckCpp.tauExec = [ioMemExec]
+ioMemCheckCpp.tauEnv = [ioMemCheckEnv]
+ioMemCheckCpp.timeout = 60
+ioMemCheckCpp.expectedStdout = "IO_MEM_CHECK_CPP_OK"
+ioMemCheckCpp.ioMemVerify = "cpp"
+
+# Deterministic PAPI hardware counter accuracy tests (programs/papi_check/)
+papiCheckSerial = TestApp("papi_check", "./papi_check_serial", tauExample=False, name="papi_check_serial")
+papiCheckSerial.rootDir = "programs"
+papiCheckSerial.buildCommand = "make clean; make serial"
+papiCheckSerial.useTauComp = True
+papiCheckSerial.tauBuilders = [DefaultTauBuild, CompInstTauBuild]
+papiCheckSerial.tauExec = [noExec]
+papiCheckSerial.tauEnv = [papiCheckEnv, papiCheckMultiplexEnv, papiFpEnv]
+papiCheckSerial.timeout = 60
+papiCheckSerial.expectedStdout = "PAPI_CHECK_OK"
+papiCheckSerial.papiVerify = "serial"
+
+papiCheckPthread = TestApp("papi_check", "./papi_check_pthread", tauExample=False, name="papi_check_pthread")
+papiCheckPthread.rootDir = "programs"
+papiCheckPthread.buildCommand = "make clean; make pthread"
+papiCheckPthread.useTauComp = True
+papiCheckPthread.tauBuilders = [DefaultTauBuild]
+papiCheckPthread.tauExec = [noExec]
+papiCheckPthread.tauEnv = [papiCheckEnv]
+papiCheckPthread.timeout = 60
+papiCheckPthread.expectedStdout = "PAPI_CHECK_OK"
+papiCheckPthread.papiVerify = "pthread"
+
+# Deterministic selective instrumentation & runtime throttling tests
+selectCheck = TestApp("select_check", "./select_check", tauExample=False, name="select_check")
+selectCheck.rootDir = "programs"
+selectCheck.buildCommand = "make clean; make"
+selectCheck.useTauComp = True
+selectCheck.tauBuilders = [DefaultTauBuild, CompInstTauBuild, SALTTauBuild, LLVMTauBuild]
+selectCheck.tauExec = [noExec]
+selectCheck.tauEnv = [selectCompileEnv, selectRuntimeEnv]
+selectCheck.timeout = 60
+selectCheck.expectedStdout = "SELECT_CHECK_OK"
+selectCheck.selectVerify = True
+
+# TAU's built-in selective-instrumentation parser unit suite across all consumers
+# (pdt, dyninst, runtime-plugin, llvm, shell, salt).
+selectParserSuite = TestApp(
+    "selective_instrumentation", "bash", tauExample=True, name="selective_instrumentation"
+)
+selectParserSuite.arguments = "./run_all.sh"
+selectParserSuite.buildCommand = "true"
+selectParserSuite.useTauComp = False
+selectParserSuite.tauBuilders = [DefaultTauBuild]
+selectParserSuite.tauExec = [noExec]
+selectParserSuite.tauEnv = [unitScriptEnv]
+selectParserSuite.testEnv = {"PDTDIR": TAU_DYNAMIC_TOK_PREFIX + "PDTDIR" + TAU_DYNAMIC_TOK_SUFFIX}
+selectParserSuite.stubRequirements = ["PDTDIR"]
+selectParserSuite.expectProfile = False
+selectParserSuite.timeout = 120
+selectParserSuite.expectedStdout = "failed=0"
+
+throttleCheck = TestApp("throttle_check", "./throttle_check", tauExample=False, name="throttle_check")
+throttleCheck.rootDir = "programs"
+throttleCheck.buildCommand = "make clean; make"
+throttleCheck.useTauComp = True
+throttleCheck.tauBuilders = [DefaultTauBuild, CompInstTauBuild]
+throttleCheck.tauExec = [noExec]
+throttleCheck.tauEnv = [throttleEnv]
+throttleCheck.timeout = 60
+throttleCheck.expectedStdout = "THROTTLE_CHECK_OK"
+throttleCheck.throttleVerify = True
+
+# Deterministic GPU activity, memcpy, annotation, and PC sampling accuracy tests
+gpuCheckCuda = TestApp("gpu_check/cuda", "./gpu_check_cuda", tauExample=False, name="gpu_check_cuda")
+gpuCheckCuda.rootDir = "programs"
+gpuCheckCuda.buildCommand = "make clean; make"
+gpuCheckCuda.useTauComp = False
+gpuCheckCuda.tauBuilders = [DefaultTauBuild]
+gpuCheckCuda.tauExec = [cuptiExec, cuptiPcExec]
+gpuCheckCuda.tauEnv = [defaultEnv, gpuUmEnv, otf2Env, perfettoEnv]
+gpuCheckCuda.timeout = 120
+gpuCheckCuda.expectedStdout = "GPU_CHECK_OK"
+gpuCheckCuda.gpuVerify = "cuda"
+gpuCheckCuda.requireGpuPcSamples = True
+
+gpuCheckHip = TestApp("gpu_check/hip", "./gpu_check_hip", tauExample=False, name="gpu_check_hip")
+gpuCheckHip.rootDir = "programs"
+gpuCheckHip.buildCommand = "make clean; make"
+gpuCheckHip.useTauComp = False
+gpuCheckHip.tauBuilders = [DefaultTauBuild]
+gpuCheckHip.tauExec = [rocmActivityExec, rocmExec]
+gpuCheckHip.tauEnv = [defaultEnv, otf2Env, perfettoEnv]
+gpuCheckHip.timeout = 120
+gpuCheckHip.expectedStdout = "GPU_CHECK_OK"
+gpuCheckHip.gpuVerify = "rocm"
+gpuCheckHip.requireGpuPcSamples = True
+
+gpuCheckL0 = TestApp("gpu_check/l0", "./gpu_check_l0", tauExample=False, name="gpu_check_l0")
+gpuCheckL0.rootDir = "programs"
+gpuCheckL0.buildCommand = "make clean; make"
+gpuCheckL0.useTauComp = False
+gpuCheckL0.tauBuilders = [DefaultTauBuild]
+gpuCheckL0.tauExec = [oneAPIExec]
+gpuCheckL0.tauEnv = [defaultEnv, otf2Env, perfettoEnv]
+gpuCheckL0.timeout = 120
+gpuCheckL0.expectedStdout = "GPU_CHECK_OK"
+gpuCheckL0.gpuVerify = "l0"
+
 matmultF90 = TestApp("mm", "./matmult", name="mm_mpi")
 matmultF90.useMPI = True
 matmultF90.useTauComp = True
@@ -789,6 +1001,7 @@ pythonAutoTest.tauExec = [noExec]
 pythonAutoTest.testEnv = {"PYTHONPATH": TAU_PYTHON_BINDINGS_DIR}
 pythonAutoTest.configRequirements = {"use_libpython": True}
 pythonAutoTest.expectedStdout = "Inside f2: sleeping for 2 secs..."
+pythonAutoTest.pythonVerify = "python_auto"
 
 pythonManualTest = TestApp("python", "python3", tauExample=True, name="python_manual")
 pythonManualTest.arguments = "manual.py"
@@ -799,6 +1012,7 @@ pythonManualTest.tauExec = [noExec]
 pythonManualTest.testEnv = {"PYTHONPATH": TAU_PYTHON_BINDINGS_DIR}
 pythonManualTest.configRequirements = {"use_libpython": True}
 pythonManualTest.expectedStdout = "Sleeping for 2 secs ..."
+pythonManualTest.pythonVerify = "python_manual"
 
 pythonTauPythonTest = TestApp("python", "tau_python", tauExample=True, name="python_tau_python")
 pythonTauPythonTest.arguments = "-T serial,python firstprime.py"
@@ -807,11 +1021,13 @@ pythonTauPythonTest.useTauComp = False
 pythonTauPythonTest.tauBuilders = [DefaultTauBuild]
 pythonTauPythonTest.tauExec = [noExec]
 pythonTauPythonTest.expectedStdout = "The first prime number after"
+pythonTauPythonTest.pythonVerify = "python_tau_python"
 
 ompCxx = TestApp("openmp/multitask_openmp", "./multitask_openmp", tauExample=True)
 ompCxx.useMPI = False
 ompCxx.useTauComp = True
 ompCxx.expectedStdout = "Normal end of execution."
+ompCxx.openmpVerify = True
 
 NPBBT = TestApp("NPB3.4-MPI", "./bin/bt.W.x", tauExample=True)
 NPBBT.useMPI = True
@@ -839,6 +1055,7 @@ cudaStream.tauExec.append(cuptiPcExec)
 #cudaStream.tauBuilders.remove(DefaultTauBuild)
 cudaStream.tauBuilders.remove(CompInstTauBuild)
 cudaStream.expectedStdout = "blocks:"
+cudaStream.requireGpuPcSamples = True
 
 cudaMpiTest = TestApp("gpu/cuda/mpi_cuda", "./add", tauExample=True)
 cudaMpiTest.useMPI = True
@@ -847,6 +1064,7 @@ cudaMpiTest.tauBuilders = [DefaultTauBuild]
 cudaMpiTest.tauExec = [cuptiExec]
 cudaMpiTest.tauEnv = [defaultEnv, mergedEnv, otf2Env]
 cudaMpiTest.expectedStdout = "Test PASSED"
+cudaMpiTest.gpuMultiRankVerify = "cuda"
 
 cudaOMP = TestApp("gpu/cuda/hybrid_omp_cuda", "./matmult", tauExample=True)
 cudaOMP.tauExec.remove(noExec)
@@ -880,13 +1098,13 @@ OpenMPConf = TAUConfiguration([openmp], "SERIAL,OPENMP,OMPT", [
 MPIPthreadConf = TAUConfiguration([mpi, pthread], "PTHREAD", [matmultF90])
 
 CudaConf = TAUConfiguration(
-    [cuda, opari], "SERIAL,CUPTI,PDT,OPENMP,OPARI", [cudaStream, cudaOMP])
+    [cuda, opari], "SERIAL,CUPTI,PDT,OPENMP,OPARI", [gpuCheckCuda, cudaStream, cudaOMP])
 CudaMPIConf = TAUConfiguration(
     [mpi, cuda], "MPI,CUPTI,PDT", [cudaMpiTest])
 
-RocmConf = TAUConfiguration([rocm], "SERIAL,ROCM", [rocmTest, rocmHipVecAdd])
+RocmConf = TAUConfiguration([rocm], "SERIAL,ROCM", [gpuCheckHip, rocmTest, rocmHipVecAdd])
 
-oneAPIConf = TAUConfiguration(["level_zero"],"SERIAL,LEVEL_ZERO",[oneAPITest])
+oneAPIConf = TAUConfiguration(["level_zero"],"SERIAL,LEVEL_ZERO",[gpuCheckL0, oneAPITest])
 
 # ,PAPI "NPB-MPI/BT","NPB-MPI/IS"
 MPIConf = TAUConfiguration([mpi], "MPI,PDT", [
@@ -908,7 +1126,12 @@ NoPdtConf = TAUConfiguration([no_pdt], "SERIAL", [minimalHelloNoPdt])
 SerConf = TAUConfiguration([], "SERIAL,PDT", [
     minimalHello,
     forkTest,
+    papiCheckSerial,
+    selectCheck,
+    selectParserSuite,
+    throttleCheck,
     ioMemCheckSerial,
+    ioMemCheckCpp,
     validateC, validateCpp,
     validateFflink, validateFclink, validateFcpplink,
     validateCompF, validatePdtC, validatePdtF, validatePdtGF,
@@ -916,6 +1139,7 @@ SerConf = TAUConfiguration([], "SERIAL,PDT", [
 PhaseConf = TAUConfiguration([phase], "SERIAL,PHASE", [phaseTestCpp])
 PThreadConf = TAUConfiguration([pthread], "SERIAL,PTHREAD", [
                                pthreadTestCpp, matmultF90Serial,
+                               papiCheckPthread,
                                ebsStressPthread, lockStressPthread,
                                ioMemCheckPthread,
                                overheadBenchPthread])

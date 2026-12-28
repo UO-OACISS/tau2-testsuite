@@ -1,0 +1,22 @@
+# Selective instrumentation rules for programs/select_check/
+# - Leading '#' must be quoted so it is parsed as a wildcard, not a comment.
+# - sel_excluded_func appears in both lists: EXCLUDE must beat INCLUDE.
+# - Bare sel_excluded_func is also supported by GCC's -finstrument-functions-exclude-function-list.
+# - "#sel_wildcard_#" excludes both sel_wildcard_hidden_1 and sel_wildcard_hidden_2.
+# - sel_unlisted_func is absent from INCLUDE: excluded by backends supporting INCLUDE.
+BEGIN_EXCLUDE_LIST
+sel_excluded_func
+"#sel_excluded_func#"
+"#sel_wildcard_#"
+END_EXCLUDE_LIST
+
+BEGIN_INCLUDE_LIST
+".TAU application"
+main
+"#main#"
+sel_included_func
+"#sel_included_func#"
+sel_excluded_func
+"#sel_excluded_func#"
+"#sel_wildcard_#"
+END_INCLUDE_LIST

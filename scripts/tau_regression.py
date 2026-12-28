@@ -16,6 +16,7 @@ import signal
 import html
 import math
 import configs
+import correctness_checks
 import overhead_tracker
 from tests import *
 from subprocess import check_output
@@ -32,6 +33,8 @@ TEST_ROOT=""
 TAU_ROOT=""
 _OVERHEAD_SAMPLES = {}
 _SALT_AVAILABLE = None
+_PAPI_FP_PRESET_CACHE = {}
+_OTF2_PRINT_CACHE = {}
 
 # ---------------------------------------------------------------------------
 # Profile comparison configuration
@@ -1467,7 +1470,109 @@ def batchBuildTAU(config, testmap):
 
 # def checkSILCDump(config, testName):
 
-def checkTraces(config, testName):
+def _report_check_result(ok, summary, failures, warnings, testName):
+    """Emit structured output/warning/error lines from a correctness_checks validator."""
+    for w in warnings:
+        warning(f"{html.escape(w)} ({testName})")
+    for f in failures:
+        error(f"{html.escape(f)} ({testName})")
+    if ok and summary:
+        output(f"{html.escape(summary)} ({testName})")
+
+
+def _find_otf2_print(config=None):
+    """Locate TAU's otf2-print binary (via TAU_MAKEFILE, TAU_ROOT, or PATH)."""
+    tau_mk = _get_tau_makefile_path()
+    cache_key = (tau_mk or "", TAU_ROOT or "", getattr(config, "arch", "") if config else "")
+    if cache_key in _OTF2_PRINT_CACHE:
+        return _OTF2_PRINT_CACHE[cache_key]
+
+    found = ""
+    if tau_mk:
+        for var in ("OTFINC", "OTFLIB"):
+            val = _read_tau_makefile_value(var, tau_mk)
+            if val:
+                cand = os.path.normpath(os.path.join(val, "..", "bin", "otf2-print"))
+                if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                    found = cand
+                    break
+
+    if not found and TAU_ROOT and config is not None:
+        arch_dir = os.path.join(TAU_ROOT, getattr(config, "arch", ""))
+        for cand in sorted(glob.glob(os.path.join(arch_dir, "otf2-*", "bin", "otf2-print"))):
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                found = cand
+                break
+
+    if not found:
+        rc, out, to = _run_check_cmd("command -v otf2-print", timeout=15, summary_label="Probe otf2-print")
+        if not to and rc == 0 and out.strip():
+            found = out.strip().splitlines()[0].strip()
+
+    _OTF2_PRINT_CACHE[cache_key] = found
+    return found
+
+
+def _probe_papi_fp_preset(config):
+    """Return 'PAPI_DP_OPS' or 'PAPI_FP_OPS' if available on host, else ''."""
+    papi_opt = getattr(config, "papi", "") or ""
+    if not papi_opt:
+        return ""
+    if papi_opt in _PAPI_FP_PRESET_CACHE:
+        return _PAPI_FP_PRESET_CACHE[papi_opt]
+
+    papi_dir = ""
+    if papi_opt.startswith("-papi="):
+        papi_dir = papi_opt[len("-papi="):].strip()
+    elif os.path.isdir(papi_opt.strip()):
+        papi_dir = papi_opt.strip()
+
+    avail_bin = ""
+    if papi_dir:
+        cand = os.path.join(papi_dir, "bin", "papi_avail")
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            avail_bin = cand
+    if not avail_bin:
+        avail_bin = "papi_avail"
+
+    rc, out, to = _run_check_cmd(
+        f'"{avail_bin}" 2>/dev/null || true',
+        timeout=20,
+        summary_label="Probe PAPI FP presets",
+    )
+    chosen = ""
+    if not to and rc == 0 and out:
+        avail_map = {}
+        for line in out.splitlines():
+            m = re.match(r"^\s*(PAPI_(?:DP|FP)_OPS)\s+0x[0-9a-fA-F]+\s+(Yes|No)\b", line)
+            if m:
+                avail_map[m.group(1)] = (m.group(2) == "Yes")
+        if avail_map.get("PAPI_DP_OPS"):
+            chosen = "PAPI_DP_OPS"
+        elif avail_map.get("PAPI_FP_OPS"):
+            chosen = "PAPI_FP_OPS"
+
+    _PAPI_FP_PRESET_CACHE[papi_opt] = chosen
+    return chosen
+
+
+def _compiler_supports_gnu_exclude(tau_stub):
+    """Return True if CompInst on this stub uses GCC's -finstrument-functions-exclude-function-list."""
+    if not tau_stub:
+        return False
+    compinst_opt = _read_tau_makefile_value("TAU_COMPINST_OPTION", tau_stub) or ""
+    tau_cc = _read_tau_makefile_value("TAU_CC", tau_stub) or ""
+    if "finstrument-functions" not in compinst_opt:
+        return False
+    if "finstrument-functions-after-inlining" in compinst_opt:
+        return False
+    cc_base = os.path.basename(tau_cc.split()[0]) if tau_cc.split() else ""
+    if any(tok in cc_base.lower() for tok in ("clang", "icx", "nvc", "pgcc")):
+        return False
+    return True
+
+
+def checkTraces(config, testName, expect_mpi=False, expected_funcs=None):
     traceFormat = os.environ.get("TAU_TRACE_FORMAT", "").upper()
     res = 0
 
@@ -1488,10 +1593,18 @@ def checkTraces(config, testName):
         if empty:
             error("OTF2 trace files are empty: " + ", ".join(empty))
             res = 1
-        # Sanity check: run otf2-print if available
-        if res == 0 and systemq("which otf2-print") == 0:
-            if system2Min("otf2-print traces.otf2") != 0:
-                warning("otf2-print failed on traces.otf2")
+        if res == 0:
+            otf2_bin = _find_otf2_print(config)
+            ok, summary, failures, warns = correctness_checks.validate_otf2_trace(
+                otf2_bin,
+                trace_path="traces.otf2",
+                expect_mpi=expect_mpi,
+                expected_funcs=expected_funcs,
+                shell_prefix=spackEnv,
+            )
+            _report_check_result(ok, summary, failures, warns, testName)
+            if not ok:
+                res = 1
         systemq("rm -f traces.def traces.otf2")
         systemq("rm -rf traces")
 
@@ -1504,9 +1617,13 @@ def checkTraces(config, testName):
             error("tau.perfetto.gz is empty")
             res = 1
         else:
-            # Sanity check: verify gzip integrity
-            if systemq("gzip -t tau.perfetto.gz") != 0:
-                error("tau.perfetto.gz is not a valid gzip file")
+            ok, summary, failures, warns = correctness_checks.validate_perfetto_trace(
+                "tau.perfetto.gz",
+                expect_mpi=expect_mpi,
+                expected_funcs=expected_funcs,
+            )
+            _report_check_result(ok, summary, failures, warns, testName)
+            if not ok:
                 res = 1
         systemq("rm -f tau.perfetto.gz")
 
@@ -2902,6 +3019,8 @@ def CheckOutput(
     testType,
     resolvedEnv=None,
     negProfileWarnings=None,
+    expectMpiTrace=False,
+    traceExpectedFuncs=None,
 ):
     res = 0
     errors_before = errorsFound
@@ -2950,16 +3069,26 @@ def CheckOutput(
             negProfileWarnings=negProfileWarnings,
         )
         # Always run hardware-independent structural invariant checks on flat profiles
-        # (non-negative wall-clock times, Incl >= Excl, non-negative call counts).
+        # (non-negative wall-clock times, Incl >= Excl, non-negative call counts)
+        # and on merged XML profiles.
         if not useXml:
             checkProfileInvariants(testName)
+        else:
+            ok_x, sum_x, fail_x, warn_x = correctness_checks.validate_merged_xml_invariants(
+                "tauprofile.xml"
+            )
+            _report_check_result(ok_x, sum_x, fail_x, warn_x, testName)
         #res = res+checkParaProfDump(config, testName, testType) #TODO: Get access to remote taudb database
         if _PROFILE_CHECKS:
             compareToBaseline(testName)
             saveProfilesToCache(testName, errorsFound > errors_before)
     if(hasTrace):
         output("Checking Trace Output")
-        res = res+checkTraces(config, testName)
+        res = res+checkTraces(
+            config, testName,
+            expect_mpi=expectMpiTrace,
+            expected_funcs=traceExpectedFuncs,
+        )
     print("</details>")
     if res > 0:
         warning("Output error!")
@@ -3098,11 +3227,73 @@ def _check_io_mem_accuracy(mode, resolvedEnv, extra_args, useXml, testName):
         error(f"I/O & memory accuracy check failed ({testName}): no profile files found")
         return
 
+    if mode == "cpp":
+        failures = []
+        def approx_eq_cpp(actual, expected, tol=1e-2):
+            return abs(actual - expected) <= tol
+
+        per_thread_ue = []
+        merged_exact_ue = {}
+        for pf in candidates:
+            try:
+                _funcs, ues = _parse_profile_timers_and_userevents(pf)
+            except OSError as exc:
+                error(f"C++ memory accuracy check failed ({testName}): unreadable {pf}: {exc}")
+                return
+            per_thread_ue.append((pf, ues))
+            for ename, stats in ues.items():
+                merged_exact_ue.setdefault(ename, []).append(stats)
+
+        def sum_ctx_cpp(prefix, func_substr):
+            matches = []
+            for _pf, ues in per_thread_ue:
+                for ename, stats in ues.items():
+                    if ename.startswith(prefix) and func_substr in ename:
+                        matches.append(stats)
+            return _merge_userevent_stats(matches)
+
+        for kind in ("Heap Allocate : ", "Heap Free : "):
+            ev = sum_ctx_cpp(kind, "test_known_cpp_new_delete")
+            if ev is None:
+                failures.append(f"missing C++ memory context event '{kind}...test_known_cpp_new_delete'")
+            elif (
+                ev["num"] != 1
+                or not approx_eq_cpp(ev["min"], 163840.0)
+                or not approx_eq_cpp(ev["max"], 163840.0)
+                or not approx_eq_cpp(ev["total"], 163840.0)
+            ):
+                failures.append(
+                    f"'{kind}...test_known_cpp_new_delete' mismatch: got n={ev['num']} "
+                    f"min={ev['min']:.6g} max={ev['max']:.6g} total={ev['total']:.6g} "
+                    f"(expected n=1 min=163840 max=163840 total=163840)"
+                )
+        for ename in merged_exact_ue:
+            if ename.startswith("Memory Error!"):
+                failures.append(f"unexpected memory error event: '{ename}'")
+        false_leak = sum_ctx_cpp("MEMORY LEAK!", "test_known_cpp_new_delete")
+        if false_leak is not None:
+            failures.append(f"false-positive MEMORY LEAK! reported for C++ delete[]: {false_leak}")
+
+        if failures:
+            for msg in failures:
+                error(f"C++ memory accuracy check failed ({testName}): {msg}")
+        else:
+            output(
+                f"C++ memory accuracy check OK ({testName}): "
+                f"new[]/delete[] exact 163840B allocation/free + 0 false leaks verified."
+            )
+        return
+
     n_workers = 4 if mode == "pthread" else 1
     expected_files = (
         [f".io_mem_check_t{t}.bin" for t in range(n_workers)]
         if mode == "pthread"
         else [".io_mem_check_serial.bin"]
+    )
+    expected_stdio_files = (
+        [f".io_mem_check_stdio_t{t}.bin" for t in range(n_workers)]
+        if mode == "pthread"
+        else [".io_mem_check_stdio_serial.bin"]
     )
     expect_leak = "--leak" in (extra_args or "").split()
 
@@ -3179,18 +3370,52 @@ def _check_io_mem_accuracy(mode, resolvedEnv, extra_args, useXml, testName):
                     f"(expected n={exp_n}, mean>0)"
                 )
 
-    # Global I/O totals & POSIX timer call counts
+    # --- 1b. Per-file exact stdio (fopen/fwrite/fread/fclose) accounting ---
+    for sfname in expected_stdio_files:
+        sw_key = f"Bytes Written <file={sfname}>"
+        sw_ev = _merge_userevent_stats(merged_exact_ue.get(sw_key, []))
+        if sw_ev is None:
+            failures.append(f"missing stdio I/O user event '{sw_key}'")
+        elif (
+            sw_ev["num"] != 2
+            or not approx_eq(sw_ev["min"], 3072.0)
+            or not approx_eq(sw_ev["max"], 9216.0)
+            or not approx_eq(sw_ev["total"], 12288.0)
+        ):
+            failures.append(
+                f"'{sw_key}' mismatch: got n={sw_ev['num']} min={sw_ev['min']:.6g} "
+                f"max={sw_ev['max']:.6g} total={sw_ev['total']:.6g} "
+                f"(expected n=2 min=3072 max=9216 total=12288)"
+            )
+
+        sr_key = f"Bytes Read <file={sfname}>"
+        sr_ev = _merge_userevent_stats(merged_exact_ue.get(sr_key, []))
+        if sr_ev is None:
+            failures.append(f"missing stdio I/O user event '{sr_key}'")
+        elif (
+            sr_ev["num"] != 2
+            or not approx_eq(sr_ev["min"], 5120.0)
+            or not approx_eq(sr_ev["max"], 7168.0)
+            or not approx_eq(sr_ev["total"], 12288.0)
+        ):
+            failures.append(
+                f"'{sr_key}' mismatch: got n={sr_ev['num']} min={sr_ev['min']:.6g} "
+                f"max={sr_ev['max']:.6g} total={sr_ev['total']:.6g} "
+                f"(expected n=2 min=5120 max=7168 total=12288)"
+            )
+
+    # Global I/O totals & POSIX + stdio timer call counts
     g_bw = _merge_userevent_stats(merged_exact_ue.get("Bytes Written", []))
-    if g_bw is None or g_bw["num"] < 4 * n_workers or g_bw["total"] < 24576.0 * n_workers - 1.0:
+    if g_bw is None or g_bw["num"] < 6 * n_workers or g_bw["total"] < 36864.0 * n_workers - 1.0:
         failures.append(
             f"global 'Bytes Written' too low or missing: {g_bw} "
-            f"(expected n>={4 * n_workers}, total>={24576 * n_workers})"
+            f"(expected n>={6 * n_workers}, total>={36864 * n_workers})"
         )
     g_br = _merge_userevent_stats(merged_exact_ue.get("Bytes Read", []))
-    if g_br is None or g_br["num"] < 2 * n_workers or g_br["total"] < 24576.0 * n_workers - 1.0:
+    if g_br is None or g_br["num"] < 4 * n_workers or g_br["total"] < 36864.0 * n_workers - 1.0:
         failures.append(
             f"global 'Bytes Read' too low or missing: {g_br} "
-            f"(expected n>={2 * n_workers}, total>={24576 * n_workers})"
+            f"(expected n>={4 * n_workers}, total>={36864 * n_workers})"
         )
 
     for syscall_name, min_calls in (
@@ -3198,6 +3423,8 @@ def _check_io_mem_accuracy(mode, resolvedEnv, extra_args, useXml, testName):
         ("write()", 4 * n_workers),
         ("read()", 2 * n_workers),
         ("close()", 2 * n_workers),
+        ("fwrite()", 2 * n_workers),
+        ("fread()", 2 * n_workers),
     ):
         # Match e.g. "open()" or "open64()" recorded under TAU_IO
         stem = syscall_name[:-2]
@@ -3337,9 +3564,56 @@ def _check_io_mem_accuracy(mode, resolvedEnv, extra_args, useXml, testName):
         leak_note = " + 77777B leak detected" if expect_leak else " + 0 false leaks"
         output(
             f"I/O & memory accuracy check OK ({testName}): "
-            f"{n_workers} worker(s) exact POSIX I/O (24576B W/R each) + "
+            f"{n_workers} worker(s) exact POSIX (24576B) + stdio (12288B) W/R + "
             f"malloc/calloc/realloc/memalign totals verified{leak_note}."
         )
+
+
+def _check_papi_accuracy(mode, config, resolvedEnv, useXml, testName):
+    """Load active PAPI metric profiles and run correctness_checks.validate_papi_accuracy."""
+    papi_metrics = _extract_papi_metrics(config, resolvedEnv)
+    if not papi_metrics:
+        return
+    multiplexed = _is_papi_multiplexing_enabled(resolvedEnv)
+    metric_profile_map = {}
+
+    if useXml:
+        if not os.path.isfile("tauprofile.xml"):
+            error(f"PAPI accuracy check failed ({testName}): tauprofile.xml not found")
+            return
+        try:
+            parsed = correctness_checks.parse_merged_xml_profiles("tauprofile.xml")
+        except Exception as exc:
+            error(f"PAPI accuracy check failed ({testName}): XML parse error: {exc}")
+            return
+        for metric in papi_metrics:
+            entries = []
+            for tid_str, td in sorted(parsed["threads"].items()):
+                tlist = td["timers_by_metric"].get(metric)
+                if tlist is None:
+                    for mk, mv in td["timers_by_metric"].items():
+                        if mk.upper() == metric.upper():
+                            tlist = mv
+                            break
+                if tlist:
+                    entries.append((f"tauprofile.xml[{tid_str}]", td["rank"], td["thr"], tlist))
+            metric_profile_map[metric] = entries
+    else:
+        for metric in papi_metrics:
+            pfiles = _find_papi_profile_files(metric)
+            entries = []
+            for pf in pfiles:
+                try:
+                    timers, _ues = correctness_checks.parse_profile_full(pf)
+                except OSError:
+                    continue
+                entries.append((pf, _profile_rank_from_path(pf), _profile_thread_from_path(pf), timers))
+            metric_profile_map[metric] = entries
+
+    ok, summary, failures, warns = correctness_checks.validate_papi_accuracy(
+        mode, papi_metrics, metric_profile_map, multiplexed=multiplexed
+    )
+    _report_check_result(ok, summary, failures, warns, testName)
 
 
 def FullClean():
@@ -4244,6 +4518,8 @@ def RunAllTests(config, buildApps):
                                     continue
                                 if getattr(envSet, "memOnly", False) and not tauExec.useMemory:
                                     continue
+                                if getattr(envSet, "noPcSampling", False) and getattr(tauExec, "isGpuPcSampling", False):
+                                    continue
                                 req_plugin = getattr(envSet, "requiredPluginFile", "")
                                 if req_plugin:
                                     sdir = _resolve_tau_shared_dir(tauBuild.stub)
@@ -4255,6 +4531,13 @@ def RunAllTests(config, buildApps):
                                 resolvedEnv = _resolve_dynamic_env_dict(
                                     envSet.resolveFor(config, tauExec), tauBuild.stub
                                 )
+                                if getattr(envSet, "usePapiFpMetric", False):
+                                    fp_preset = _probe_papi_fp_preset(config)
+                                    if not fp_preset:
+                                        output("Skipping " + envSet.name +
+                                               " (neither PAPI_DP_OPS nor PAPI_FP_OPS available on host)")
+                                        continue
+                                    resolvedEnv["TAU_METRICS"] = "TIME:" + fp_preset
                                 hasTrace = resolvedEnv.get("TAU_TRACE", "1") != "0"
 
                                 runres = 0
@@ -4312,10 +4595,15 @@ def RunAllTests(config, buildApps):
                                     useXml = False
                                     if TAU_PROFILE_FORMAT in resolvedEnv and resolvedEnv[TAU_PROFILE_FORMAT] == "merged":
                                         useXml = True
+                                    expectProf = getattr(tauTest, "expectProfile", True) and (
+                                        resolvedEnv.get("TAU_PROFILE", "1") != "0"
+                                    )
                                     CheckOutput(
-                                        config, hasTrace, hasProf, useXml, testName, testType,
+                                        config, hasTrace, expectProf, useXml, testName, testType,
                                         resolvedEnv=resolvedEnv,
-                                        negProfileWarnings=negProfileWarnings)
+                                        negProfileWarnings=negProfileWarnings,
+                                        expectMpiTrace=tauTest.useMPI,
+                                        traceExpectedFuncs=getattr(tauTest, "traceExpectedFuncs", None))
                                     if getattr(tauTest, "requireSamples", False) and tauExec.useEBS:
                                         _check_ebs_samples_present(useXml, testName)
                                     io_mem_mode = getattr(tauTest, "ioMemVerify", "")
@@ -4323,6 +4611,71 @@ def RunAllTests(config, buildApps):
                                         _check_io_mem_accuracy(
                                             io_mem_mode, resolvedEnv, extra_args, useXml, testName
                                         )
+                                    papi_mode = getattr(tauTest, "papiVerify", "")
+                                    if papi_mode:
+                                        eff_papi_mode = "fp" if getattr(envSet, "usePapiFpMetric", False) else papi_mode
+                                        _check_papi_accuracy(
+                                            eff_papi_mode, config, resolvedEnv, useXml, testName
+                                        )
+                                    gpu_backend = getattr(tauTest, "gpuVerify", "")
+                                    if gpu_backend and not getattr(tauExec, "isGpuPcSampling", False):
+                                        ok_g, sum_g, fail_g, warn_g = correctness_checks.validate_gpu_accuracy(
+                                            gpu_backend,
+                                            extra_args=extra_args,
+                                            resolved_env=resolvedEnv,
+                                            use_xml=useXml,
+                                        )
+                                        _report_check_result(ok_g, sum_g, fail_g, warn_g, testName)
+                                    if getattr(tauTest, "requireGpuPcSamples", False) and getattr(tauExec, "isGpuPcSampling", False):
+                                        pc_backend = getattr(tauExec, "gpuBackend", "") or gpu_backend
+                                        ok_pc, sum_pc, fail_pc, warn_pc = correctness_checks.validate_gpu_pc_samples(
+                                            pc_backend, use_xml=useXml
+                                        )
+                                        _report_check_result(ok_pc, sum_pc, fail_pc, warn_pc, testName)
+                                    gpu_mr_backend = getattr(tauTest, "gpuMultiRankVerify", "")
+                                    if gpu_mr_backend:
+                                        ok_mr, sum_mr, fail_mr, warn_mr = correctness_checks.validate_gpu_multirank(
+                                            gpu_mr_backend, use_xml=useXml
+                                        )
+                                        _report_check_result(ok_mr, sum_mr, fail_mr, warn_mr, testName)
+                                    if getattr(tauTest, "mpiMsgVerify", False):
+                                        ok_m, sum_m, fail_m, warn_m = correctness_checks.validate_mpi_message_accuracy(
+                                            resolved_env=resolvedEnv, use_xml=useXml
+                                        )
+                                        _report_check_result(ok_m, sum_m, fail_m, warn_m, testName)
+                                    if getattr(tauTest, "selectVerify", False):
+                                        ok_s, sum_s, fail_s, warn_s = correctness_checks.validate_select_accuracy(
+                                            tauTestBuild.name,
+                                            resolved_env=resolvedEnv,
+                                            use_xml=useXml,
+                                            compiler_supports_gnu_exclude=_compiler_supports_gnu_exclude(tauBuild.stub),
+                                        )
+                                        _report_check_result(ok_s, sum_s, fail_s, warn_s, testName)
+                                    if getattr(tauTest, "throttleVerify", False):
+                                        ok_t, sum_t, fail_t, warn_t = correctness_checks.validate_throttle_accuracy(
+                                            use_xml=useXml
+                                        )
+                                        _report_check_result(ok_t, sum_t, fail_t, warn_t, testName)
+                                    if getattr(tauTest, "phaseVerify", False):
+                                        ok_ph, sum_ph, fail_ph, warn_ph = correctness_checks.validate_phase_profiles(
+                                            use_xml=useXml
+                                        )
+                                        _report_check_result(ok_ph, sum_ph, fail_ph, warn_ph, testName)
+                                    if getattr(tauTest, "openmpVerify", False):
+                                        ok_o, sum_o, fail_o, warn_o = correctness_checks.validate_openmp_profiles(
+                                            resolved_env=resolvedEnv, use_xml=useXml
+                                        )
+                                        _report_check_result(ok_o, sum_o, fail_o, warn_o, testName)
+                                    py_verify = getattr(tauTest, "pythonVerify", "")
+                                    if py_verify:
+                                        ok_py, sum_py, fail_py, warn_py = correctness_checks.validate_python_profiles(
+                                            py_verify, use_xml=useXml
+                                        )
+                                        _report_check_result(ok_py, sum_py, fail_py, warn_py, testName)
+                                    ok_rf, sum_rf, fail_rf, warn_rf = correctness_checks.validate_runtime_feature_env(
+                                        envSet.name, resolved_env=resolvedEnv, use_xml=useXml
+                                    )
+                                    _report_check_result(ok_rf, sum_rf, fail_rf, warn_rf, testName)
                                     # Track for cross-builder comparison after all builders run.
                                     if _PROFILE_CHECKS:
                                         _bp_key = (tauBuild.execArgs, tauTest.buildDir,
@@ -4400,6 +4753,11 @@ if __name__ == "__main__":
         help="Exclude tests whose name or buildDir matches one of these values. "
              "Always applied (even when combined with --tests).",
     )
+    _parser.add_argument(
+        "--run-tag", default="", metavar="TAG",
+        help="Optional suffix appended to the remote test_root directory "
+             "(enables isolated concurrent ad-hoc runs without colliding with cron).",
+    )
     _args = _parser.parse_args()
 
     selectedConfig = _args.configuration
@@ -4419,7 +4777,7 @@ if __name__ == "__main__":
 
     #############################
 
-    TEST_ROOT = configs.test_root(run_prefix, selectedConfig)
+    TEST_ROOT = configs.test_root(run_prefix, selectedConfig, run_tag=_args.run_tag)
     TAU_ROOT = TEST_ROOT + "/tau2"
 
     # config.basedir overrides run_prefix for the test tree root.  Useful when
@@ -4428,7 +4786,7 @@ if __name__ == "__main__":
     # (Note: this is independent of config.runroot, which controls where runtests.py
     # rsyncs files and is the normal way to redirect the full automated run.)
     if config.basedir != "":
-        TEST_ROOT = configs.test_root(config.basedir, selectedConfig)
+        TEST_ROOT = configs.test_root(config.basedir, selectedConfig, run_tag=_args.run_tag)
         TAU_ROOT = TEST_ROOT + "/tau2"
 
     os.environ["TAU_ROOT"] = TAU_ROOT

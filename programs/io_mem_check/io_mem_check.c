@@ -49,6 +49,12 @@
 #define IO_READ_1 6144
 #define IO_READ_2 18432
 
+#define STDIO_WRITE_1 3072
+#define STDIO_WRITE_2 9216
+#define STDIO_TOTAL_BYTES (STDIO_WRITE_1 + STDIO_WRITE_2)
+#define STDIO_READ_1  5120
+#define STDIO_READ_2  7168
+
 #define MALLOC_SZ   131072
 #define CALLOC_CNT  256
 #define CALLOC_ESZ  512
@@ -362,10 +368,76 @@ static NOINLINE int test_known_intentional_leak(void) {
     return 0;
 }
 
-static int run_worker_checks(const char *io_path) {
+static NOINLINE int test_known_stdio_io(const char *path) {
+    unsigned char wbuf[STDIO_TOTAL_BYTES];
+    unsigned char rbuf[STDIO_TOTAL_BYTES];
+    FILE *fp;
+    size_t i;
+    size_t n1, n2;
+
+    for (i = 0; i < STDIO_TOTAL_BYTES; i++) {
+        wbuf[i] = pattern_byte(i + 53u);
+        rbuf[i] = 0;
+    }
+
+    fp = fopen(path, "wb");
+    if (!fp) {
+        perror("fopen for write");
+        return 70;
+    }
+    n1 = fwrite(wbuf, 1, STDIO_WRITE_1, fp);
+    n2 = fwrite(wbuf + STDIO_WRITE_1, 1, STDIO_WRITE_2, fp);
+    if (n1 != STDIO_WRITE_1 || n2 != STDIO_WRITE_2) {
+        fprintf(stderr, "fwrite returned (%lu, %lu)\n",
+                (unsigned long)n1, (unsigned long)n2);
+        fclose(fp);
+        unlink(path);
+        return 71;
+    }
+    if (fclose(fp) != 0) {
+        perror("fclose after write");
+        unlink(path);
+        return 72;
+    }
+
+    fp = fopen(path, "rb");
+    if (!fp) {
+        perror("fopen for read");
+        unlink(path);
+        return 73;
+    }
+    n1 = fread(rbuf, 1, STDIO_READ_1, fp);
+    n2 = fread(rbuf + STDIO_READ_1, 1, STDIO_READ_2, fp);
+    if (n1 != STDIO_READ_1 || n2 != STDIO_READ_2) {
+        fprintf(stderr, "fread returned (%lu, %lu)\n",
+                (unsigned long)n1, (unsigned long)n2);
+        fclose(fp);
+        unlink(path);
+        return 74;
+    }
+    if (fclose(fp) != 0) {
+        perror("fclose after read");
+        unlink(path);
+        return 75;
+    }
+    unlink(path);
+
+    for (i = 0; i < STDIO_TOTAL_BYTES; i++) {
+        if (rbuf[i] != wbuf[i]) {
+            fprintf(stderr, "stdio data mismatch at byte %lu\n", (unsigned long)i);
+            return 76;
+        }
+    }
+    g_sink += (unsigned long)rbuf[STDIO_TOTAL_BYTES - 1];
+    return 0;
+}
+
+static int run_worker_checks(const char *io_path, const char *stdio_path) {
     int rc;
 
     rc = test_known_posix_io(io_path);
+    if (rc != 0) return rc;
+    rc = test_known_stdio_io(stdio_path);
     if (rc != 0) return rc;
     rc = test_known_malloc_free();
     if (rc != 0) return rc;
@@ -388,11 +460,13 @@ typedef struct {
 static void *worker_entry(void *arg) {
     worker_arg_t *wa = (worker_arg_t *)arg;
     char path[64];
+    char spath[64];
 
     snprintf(path, sizeof(path), ".io_mem_check_t%d.bin", wa->tid);
+    snprintf(spath, sizeof(spath), ".io_mem_check_stdio_t%d.bin", wa->tid);
     /* Synchronize all threads so they race into first I/O & memory init. */
     pthread_barrier_wait(wa->barrier);
-    wa->rc = run_worker_checks(path);
+    wa->rc = run_worker_checks(path, spath);
     return NULL;
 }
 #endif
@@ -440,7 +514,7 @@ int main(int argc, char **argv) {
     }
     pthread_barrier_destroy(&barrier);
 #else
-    rc = run_worker_checks(".io_mem_check_serial.bin");
+    rc = run_worker_checks(".io_mem_check_serial.bin", ".io_mem_check_stdio_serial.bin");
 #endif
 
     if (rc != 0) {

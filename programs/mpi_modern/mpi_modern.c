@@ -80,6 +80,58 @@ int main(int argc, char **argv) {
     }
 #endif
 
+    /* 5. Deterministic ring point-to-point & collective message-volume check:
+     *    Every rank sends 2 messages (1024 B + 2048 B = 3072 B) to next and
+     *    receives 2 messages (1024 B + 2048 B = 3072 B) from prev, plus
+     *    executes 2 MPI_Allreduce calls (16 ints = 64 B each -> 128 B total). */
+    {
+        unsigned char sbuf1[1024];
+        unsigned char rbuf1[1024];
+        unsigned char sbuf2[2048];
+        unsigned char rbuf2[2048];
+        int ar_in[16];
+        int ar_out[16];
+        int k;
+
+        for (k = 0; k < 1024; k++) {
+            sbuf1[k] = (unsigned char)((rank + k) & 0xFF);
+            rbuf1[k] = 0;
+        }
+        for (k = 0; k < 2048; k++) {
+            sbuf2[k] = (unsigned char)((rank * 3 + k) & 0xFF);
+            rbuf2[k] = 0;
+        }
+        if (size > 1) {
+            if ((rank & 1) == 0) {
+                MPI_Send(sbuf1, 1024, MPI_BYTE, next, 41, MPI_COMM_WORLD);
+                MPI_Recv(rbuf1, 1024, MPI_BYTE, prev, 41, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+                MPI_Send(sbuf2, 2048, MPI_BYTE, next, 42, MPI_COMM_WORLD);
+                MPI_Recv(rbuf2, 2048, MPI_BYTE, prev, 42, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+            } else {
+                MPI_Recv(rbuf1, 1024, MPI_BYTE, prev, 41, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+                MPI_Send(sbuf1, 1024, MPI_BYTE, next, 41, MPI_COMM_WORLD);
+                MPI_Recv(rbuf2, 2048, MPI_BYTE, prev, 42, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+                MPI_Send(sbuf2, 2048, MPI_BYTE, next, 42, MPI_COMM_WORLD);
+            }
+            if (rbuf1[0] != (unsigned char)(prev & 0xFF) ||
+                rbuf2[0] != (unsigned char)((prev * 3) & 0xFF)) {
+                fprintf(stderr, "rank %d: P2P payload mismatch\n", rank);
+                MPI_Abort(MPI_COMM_WORLD, 4);
+            }
+        }
+        for (k = 0; k < 16; k++) {
+            ar_in[k] = rank + 1;
+            ar_out[k] = 0;
+        }
+        MPI_Allreduce(ar_in, ar_out, 16, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+        MPI_Allreduce(ar_in, ar_out, 16, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+        if (ar_out[0] != expected_sum) {
+            fprintf(stderr, "rank %d: Allreduce mismatch %d (expected %d)\n",
+                    rank, ar_out[0], expected_sum);
+            MPI_Abort(MPI_COMM_WORLD, 5);
+        }
+    }
+
     MPI_Comm_free(&shm_comm);
     MPI_Comm_free(&dup_comm);
     MPI_Barrier(MPI_COMM_WORLD);

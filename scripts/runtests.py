@@ -13,11 +13,15 @@ from __future__ import annotations
 import sys
 import os
 import re
+import fcntl
+import hashlib
 import html
 import shlex
 import shutil
 import smtplib
 import subprocess
+import tempfile
+import contextlib
 import datetime
 import email.message
 import email.utils
@@ -430,21 +434,135 @@ def ensure_npb() -> bool:
             tmp_path.unlink()
 
 
+# ── Concurrency locking (prevents cron / manual runs clobbering each other) ───
+
+def _lock_dir() -> pathlib.Path:
+    repo_hash = hashlib.sha256(str(REPO_ROOT.resolve()).encode()).hexdigest()[:12]
+    d = pathlib.Path(tempfile.gettempdir()) / f"tau2-testsuite-locks-{os.getuid()}-{repo_hash}"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _describe_lock_holder(lock_path: pathlib.Path) -> str:
+    try:
+        info = lock_path.read_text(encoding="utf-8", errors="replace").strip()
+        if info:
+            return " | ".join(line.strip() for line in info.splitlines() if line.strip())
+    except OSError:
+        pass
+    return "(holder details unavailable)"
+
+
+def _acquire_one_lock(lock_path: pathlib.Path, exclusive: bool, wait: bool) -> object:
+    mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+    flags = mode if wait else (mode | fcntl.LOCK_NB)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o644)
+    fh = os.fdopen(fd, "r+")
+    try:
+        fcntl.flock(fh.fileno(), flags)
+    except BlockingIOError:
+        holder = _describe_lock_holder(lock_path)
+        fh.close()
+        raise RuntimeError(
+            f"Lock busy: {lock_path.name} is held by another run [{holder}]. "
+            f"Pass --run-tag <tag> for an isolated workspace, --wait-lock to wait, or retry later."
+        )
+    if exclusive:
+        fh.seek(0)
+        fh.truncate()
+        fh.write(
+            f"pid={os.getpid()}\n"
+            f"started={datetime.datetime.now().isoformat(timespec='seconds')}\n"
+            f"cmd={' '.join(sys.argv)}\n"
+        )
+        fh.flush()
+    return fh
+
+
+@contextlib.contextmanager
+def acquire_run_locks(active_cfgs: list, will_update_source: bool,
+                      wait: bool = False, run_tag: str = ""):
+    """Acquire repo-source lock + sorted per-platform exclusive locks for the run.
+
+    - Exclusive source.lock when updating tau2/pdtoolkit (prevents git races
+      and mid-rsync branch/tree mutations); shared source.lock under --no-update
+      so disjoint or tagged manual runs can execute in parallel safely.
+    - Exclusive platform-<name>[-<run_tag>].lock per active platform in
+      canonical sorted order (deadlock-free) so concurrent cron/manual runs
+      sharing a remote workspace can never clobber each other's build tree.
+    """
+    ldir = _lock_dir()
+    tag_suffix = f"-{run_tag}" if run_tag else ""
+    acquired: list = []
+    try:
+        src_lock = _acquire_one_lock(
+            ldir / "source.lock", exclusive=will_update_source, wait=wait
+        )
+        acquired.append(src_lock)
+
+        seen_names = sorted({cfg.name for cfg in active_cfgs})
+        for pname in seen_names:
+            plock = _acquire_one_lock(
+                ldir / f"platform-{pname}{tag_suffix}.lock", exclusive=True, wait=wait
+            )
+            acquired.append(plock)
+        yield
+    finally:
+        for fh in reversed(acquired):
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                fh.close()
+            except OSError:
+                pass
+
+
+@contextlib.contextmanager
+def _host_staging_lock(url: str, remote_home: str, run_tag: str = ""):
+    """Serialize rsync uploads into the same (url, remote_home, run_tag) staging directory."""
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", f"{url}_{remote_home}_{run_tag}")[:80]
+    fh = _acquire_one_lock(_lock_dir() / f"staging-{safe}.lock", exclusive=True, wait=True)
+    try:
+        yield
+    finally:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            fh.close()
+        except OSError:
+            pass
+
+
 # ── Local-to-remote copy ───────────────────────────────────────────────────────
 
-def _rsync_to(src: str, url: str, remote_home: str) -> None:
-    dest = f"{url}:{remote_home}/TAU_REGRESSION"
+def _staging_repo_name(run_tag: str = "") -> str:
+    return f"{REPO_NAME}-{run_tag}" if run_tag else REPO_NAME
+
+
+def _rsync_to(src: str, url: str, remote_home: str, run_tag: str = "") -> None:
+    if run_tag:
+        stage_name = _staging_repo_name(run_tag)
+        dest = f"{url}:{remote_home}/TAU_REGRESSION/{stage_name}/"
+        rsync_src = src.rstrip("/") + "/"
+    else:
+        dest = f"{url}:{remote_home}/TAU_REGRESSION"
+        rsync_src = src
     print(f"  rsync → {dest}", flush=True)
-    r = subprocess.run(["rsync", "-k", "--delete", "-az", "-q", src, dest])
+    with _host_staging_lock(url, remote_home, run_tag=run_tag):
+        r = subprocess.run(["rsync", "-k", "--delete", "-az", "-q", rsync_src, dest])
     if r.returncode != 0:
         log_error(f"rsync to {url} failed (rc={r.returncode})")
 
 
-def local_copy(active_cfgs: list) -> None:
+def local_copy(active_cfgs: list, run_tag: str = "") -> None:
     """
     rsync REPO_ROOT to each unique (url, remoteHome) pair in the active
     platform list sequentially.  The tree lands at
-    <remoteHome>/TAU_REGRESSION/<REPO_NAME>/ on each remote host.
+    <remoteHome>/TAU_REGRESSION/<REPO_NAME>[-<run_tag>]/ on each remote host.
     """
     seen: set[tuple[str, str]] = set()
     src  = str(REPO_ROOT)
@@ -456,14 +574,15 @@ def local_copy(active_cfgs: list) -> None:
         if key in seen:
             continue
         seen.add(key)
-        _rsync_to(src, cfg.url, cfg.remoteHome)
+        _rsync_to(src, cfg.url, cfg.remoteHome, run_tag=run_tag)
 
 
 # ── Per-platform remote SSH command ────────────────────────────────────────────
 
 def _build_remote_cmd(platform: str, cfg, profile_checks: bool = False,
                       tests: list[str] | None = None,
-                      skip_tests: list[str] | None = None) -> str:
+                      skip_tests: list[str] | None = None,
+                      run_tag: str = "") -> str:
     """
     Build the shell command string executed remotely via:
         ssh <url> bash -l -c '<cmd>'
@@ -471,13 +590,15 @@ def _build_remote_cmd(platform: str, cfg, profile_checks: bool = False,
     Generates the ssh command to copy the test script to its working directory and then run it.
     """
     runroot = cfg.runroot
-    dest    = configs.test_root(runroot, platform)
+    dest    = configs.test_root(runroot, platform, run_tag=run_tag)
+    stage   = _staging_repo_name(run_tag)
 
     tests_arg = (" --tests " + " ".join(shlex.quote(t) for t in tests)) if tests else ""
     skip_tests_arg = (
         (" --skip-tests " + " ".join(shlex.quote(t) for t in skip_tests))
         if skip_tests else ""
     )
+    tag_arg = f" --run-tag {shlex.quote(run_tag)}" if run_tag else ""
 
     steps = [
         # Only module-load Python when python3 is missing or < 3.12; avoids
@@ -494,7 +615,7 @@ def _build_remote_cmd(platform: str, cfg, profile_checks: bool = False,
         "cd $HOME/TAU_REGRESSION",
         (
             f"rsync --delete -az -q "
-            f"{REPO_NAME}/scripts {REPO_NAME}/programs {REPO_NAME}/tau2 {dest}"
+            f"{stage}/scripts {stage}/programs {stage}/tau2 {dest}"
         ),
         # Smart PDT: rsync and rebuild when missing, incomplete (no libpdb.a),
         # or git HEAD differs; otherwise mark as skip-rebuild
@@ -502,11 +623,11 @@ def _build_remote_cmd(platform: str, cfg, profile_checks: bool = False,
             f"if [[ ! -d {dest}/pdtoolkit ]]"
             f" || [[ ! -f {dest}/pdtoolkit/include/pdbAll.h ]]"
             f" || [[ ! -f {dest}/pdtoolkit/{cfg.arch}/lib/libpdb.a ]]"
-            f" || [[ \"$(git -C $HOME/TAU_REGRESSION/{REPO_NAME}/pdtoolkit"
+            f" || [[ \"$(git -C $HOME/TAU_REGRESSION/{stage}/pdtoolkit"
             f" rev-parse HEAD 2>/dev/null)\""
             f" != \"$(git -C {dest}/pdtoolkit rev-parse HEAD 2>/dev/null)\" ]]"
             f"; then"
-            f"  rsync --delete -az -q {REPO_NAME}/pdtoolkit {dest};"
+            f"  rsync --delete -az -q {stage}/pdtoolkit {dest};"
             f"  rm -rf {dest}/pdtoolkit/no-build;"
             f" else"
             f"  touch {dest}/pdtoolkit/no-build;"
@@ -516,7 +637,7 @@ def _build_remote_cmd(platform: str, cfg, profile_checks: bool = False,
         f"cd {runroot}",
         # Export TAU_PROFILE_CHECKS when requested; tau_regression.py reads this.
         *((["export TAU_PROFILE_CHECKS=1"] if profile_checks else [])),
-        f"time python3 {dest}/scripts/tau_regression.py {platform} {runroot}{tests_arg}{skip_tests_arg}",
+        f"time python3 {dest}/scripts/tau_regression.py {platform} {runroot}{tests_arg}{skip_tests_arg}{tag_arg}",
     ]
     return " && ".join(steps)
 
@@ -524,11 +645,12 @@ def _build_remote_cmd(platform: str, cfg, profile_checks: bool = False,
 def _run_platform(platform: str, cfg, html_path: pathlib.Path,
                   profile_checks: bool = False,
                   tests: list[str] | None = None,
-                  skip_tests: list[str] | None = None) -> int:
+                  skip_tests: list[str] | None = None,
+                  run_tag: str = "") -> int:
     """SSH into cfg.url and run tau_regression.py, capturing all output to html_path."""
     inner = _build_remote_cmd(
         platform, cfg, profile_checks=profile_checks,
-        tests=tests, skip_tests=skip_tests,
+        tests=tests, skip_tests=skip_tests, run_tag=run_tag,
     )
     cmd   = [
         "ssh",
@@ -553,7 +675,8 @@ def _run_platform(platform: str, cfg, html_path: pathlib.Path,
 def launch_tests(active_cfgs: list, date_dir: pathlib.Path, serial: bool = False,
                  profile_checks: bool = False,
                  tests: list[str] | None = None,
-                 skip_tests: list[str] | None = None) -> dict[str, int]:
+                 skip_tests: list[str] | None = None,
+                 run_tag: str = "") -> dict[str, int]:
     """Launch all platforms in parallel; return {platform_name: exit_code}."""
     n = 1 if serial else (len(active_cfgs) or 1)
     platform_rcs: dict[str, int] = {}
@@ -567,6 +690,7 @@ def launch_tests(active_cfgs: list, date_dir: pathlib.Path, serial: bool = False
                 profile_checks,
                 tests,
                 skip_tests,
+                run_tag,
             ): cfg.name
             for cfg in active_cfgs
         }
@@ -880,7 +1004,30 @@ def parse_args() -> argparse.Namespace:
             "when combined with --tests."
         ),
     )
+    parser.add_argument(
+        "--wait-lock", "--wait",
+        dest="wait_lock",
+        action="store_true",
+        help=(
+            "Wait if another runtests.py invocation holds a conflicting source "
+            "or platform lock (default: fail fast with exit code 2)."
+        ),
+    )
+    parser.add_argument(
+        "--run-tag",
+        metavar="TAG",
+        default="",
+        help=(
+            "Optional suffix (alphanumeric, '.', '_', '-') isolating remote "
+            "staging, test_root, and per-platform locks so ad-hoc runs can "
+            "execute concurrently alongside an active cron run."
+        ),
+    )
     args = parser.parse_args()
+    if args.run_tag and not re.match(r"^[A-Za-z0-9._-]+$", args.run_tag):
+        parser.error(
+            f"Invalid --run-tag {args.run_tag!r}: must match ^[A-Za-z0-9._-]+$"
+        )
     if args.configs:
         unknown = [n for n in args.configs if n not in configs.configurations]
         if unknown:
@@ -901,18 +1048,7 @@ def main() -> int:
     if args.tau_branch:
         TAU_BRANCH = args.tau_branch
 
-    now      = datetime.datetime.now()
-    date_str = now.strftime("%Y-%m-%d_%H-%M")
-    date_dir = RESULTS_DIR / date_str
-    date_dir.mkdir(parents=True, exist_ok=True)
-
-    (RESULTS_DIR / "recent.filename").write_text(date_str + "\n")
-
-    log_path = pathlib.Path(f"/tmp/nightly-arch-test.{date_str}.log")
-    print(f"Log:     {log_path}")
-    print(f"Results: {date_dir}")
-
-    # Resolve active configs (validate names at startup)
+    # Resolve active configs (validate names at startup) before acquiring locks
     platform_names = args.configs if args.configs else ACTIVE_PLATFORMS
     if not platform_names:
         print(
@@ -926,6 +1062,33 @@ def main() -> int:
             log_error(f"Unknown platform '{name}' in ACTIVE_PLATFORMS")
         else:
             active_cfgs.append(configs.configurations[name])
+
+    # Acquire concurrency locks before touching sources or creating results dirs
+    # so overlapping cron/manual runs cannot clobber tau2/ or remote build trees.
+    try:
+        with acquire_run_locks(
+            active_cfgs,
+            will_update_source=not args.no_update,
+            wait=args.wait_lock,
+            run_tag=args.run_tag,
+        ):
+            return _main_locked(args, active_cfgs)
+    except RuntimeError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+
+def _main_locked(args: argparse.Namespace, active_cfgs: list) -> int:
+    now      = datetime.datetime.now()
+    date_str = now.strftime("%Y-%m-%d_%H-%M")
+    date_dir = RESULTS_DIR / date_str
+    date_dir.mkdir(parents=True, exist_ok=True)
+
+    (RESULTS_DIR / "recent.filename").write_text(date_str + "\n")
+
+    log_path = pathlib.Path(f"/tmp/nightly-arch-test.{date_str}.log")
+    print(f"Log:     {log_path}")
+    print(f"Results: {date_dir}")
 
     ensure_ssh_agent()
 
@@ -976,7 +1139,7 @@ def main() -> int:
 
             t0 = time.monotonic()
             lprint("=== local_copy ===")
-            local_copy(active_cfgs)
+            local_copy(active_cfgs, run_tag=args.run_tag)
             upload_elapsed = time.monotonic() - t0
             lprint(f"  done in {upload_elapsed:.0f}s")
 
@@ -987,6 +1150,7 @@ def main() -> int:
                 profile_checks=args.profile_checks,
                 tests=args.tests,
                 skip_tests=args.skip_tests,
+                run_tag=args.run_tag,
             )
             tests_elapsed = time.monotonic() - t0
             lprint(f"  done in {tests_elapsed:.0f}s")
