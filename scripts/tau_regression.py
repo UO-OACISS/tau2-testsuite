@@ -3078,6 +3078,10 @@ def CheckOutput(
         # and on merged XML profiles.
         if not useXml:
             checkProfileInvariants(testName)
+            ok_md, sum_md, fail_md, warn_md = correctness_checks.validate_profile_metadata_xml(
+                allProfileFiles
+            )
+            _report_check_result(ok_md, sum_md, fail_md, warn_md, testName)
         else:
             ok_x, sum_x, fail_x, warn_x = correctness_checks.validate_merged_xml_invariants(
                 "tauprofile.xml"
@@ -4691,6 +4695,19 @@ def RunAllTests(config, buildApps):
                                             use_xml=useXml
                                         )
                                         _report_check_result(ok_d, sum_d, fail_d, warn_d, testName)
+                                    exp_thr_per_rank = getattr(tauTest, "expectedThreadsPerRank", 0)
+                                    if exp_thr_per_rank > 0:
+                                        ok_mt, sum_mt, fail_mt, warn_mt = correctness_checks.validate_mpi_thread_counts(
+                                            expected_per_rank=exp_thr_per_rank,
+                                            use_xml=useXml,
+                                        )
+                                        _report_check_result(ok_mt, sum_mt, fail_mt, warn_mt, testName)
+                                    if getattr(tauTest, "ompColdStartVerify", False):
+                                        ok_oc, sum_oc, fail_oc, warn_oc = correctness_checks.validate_omp_cold_start(
+                                            resolved_env=resolvedEnv,
+                                            use_xml=useXml,
+                                        )
+                                        _report_check_result(ok_oc, sum_oc, fail_oc, warn_oc, testName)
                                     ok_rf, sum_rf, fail_rf, warn_rf = correctness_checks.validate_runtime_feature_env(
                                         envSet.name, resolved_env=resolvedEnv, use_xml=useXml
                                     )

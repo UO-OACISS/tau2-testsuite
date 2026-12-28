@@ -391,6 +391,20 @@ lockStressEnv.environment = {
     "MALLOC_ARENA_MAX": "1",
 }
 
+# Detached/unjoined worker teardown stress environment.
+# TAU_METRICS is omitted so resolveFor() enables platform PAPI metrics alongside
+# -io -memory and -ebs -io -memory teardown stress.
+teardownStressEnv = TauEnv("teardownStressEnv")
+teardownStressEnv.environment = {
+    "TAU_PROFILE": "1",
+    "TAU_TRACE": "0",
+    "TAU_CALLPATH": "0",
+    "TAU_COMM_MATRIX": "0",
+    "TAU_TRACK_MESSAGE": "0",
+    "TAU_TRACK_IO_PARAMS": "0",
+    "TAU_EBS_PERIOD": "500",
+}
+
 lockStressTraceOtf2Env = TauEnv("lockStressTraceOtf2Env")
 lockStressTraceOtf2Env.noExecOnly = True
 lockStressTraceOtf2Env.environment = {
@@ -613,6 +627,8 @@ class TestApp:
         self.openmpVerify = False
         self.pythonVerify = ""
         self.dyninstVerify = False
+        self.expectedThreadsPerRank = 0
+        self.ompColdStartVerify = False
         self.traceExpectedFuncs = []
 
     def matches(self, selector):
@@ -803,6 +819,41 @@ lockStressOmp.tauExec = [noExec]
 lockStressOmp.tauEnv = [lockStressEnv]
 lockStressOmp.timeout = 60
 lockStressOmp.expectedStdout = "LOCK_STRESS_OK"
+
+# Deterministic lifecycle & concurrency regression tests (runtime-lifecycle-fixes)
+teardownStress = TestApp("teardown_stress", "./teardown_stress", tauExample=False, name="teardown_stress")
+teardownStress.rootDir = "programs"
+teardownStress.buildCommand = "make clean; make"
+teardownStress.useTauComp = True
+teardownStress.tauBuilders = [DefaultTauBuild, CompInstTauBuild]
+teardownStress.tauExec = [ioMemExec, ioMemEbsExec]
+teardownStress.tauEnv = [teardownStressEnv]
+teardownStress.timeout = 90
+teardownStress.expectedStdout = "TEARDOWN_STRESS_OK"
+teardownStress.requireSamples = True
+
+mpiPthreadCheck = TestApp("mpi_pthread_check", "./mpi_pthread_check", tauExample=False, name="mpi_pthread_check")
+mpiPthreadCheck.rootDir = "programs"
+mpiPthreadCheck.buildCommand = "make clean; make"
+mpiPthreadCheck.useMPI = True
+mpiPthreadCheck.useTauComp = True
+mpiPthreadCheck.tauBuilders = [DefaultTauBuild, CompInstTauBuild]
+mpiPthreadCheck.tauExec = [noExec, ioMemExec]
+mpiPthreadCheck.tauEnv = [smokeEnv, mergedEnv]
+mpiPthreadCheck.timeout = 90
+mpiPthreadCheck.expectedStdout = "MPI_PTHREAD_CHECK_OK"
+mpiPthreadCheck.expectedThreadsPerRank = 3
+
+ompColdStart = TestApp("omp_cold_start", "./omp_cold_start", tauExample=False, name="omp_cold_start")
+ompColdStart.rootDir = "programs"
+ompColdStart.buildCommand = "make clean; make"
+ompColdStart.useTauComp = True
+ompColdStart.tauBuilders = [DefaultTauBuild, CompInstTauBuild]
+ompColdStart.tauExec = [noExec]
+ompColdStart.tauEnv = [smokeEnv]
+ompColdStart.timeout = 90
+ompColdStart.expectedStdout = "OMP_COLD_START_OK"
+ompColdStart.ompColdStartVerify = True
 
 overheadBenchPthread = TestApp("overhead_bench", "./overhead_bench_pthread", tauExample=False)
 overheadBenchPthread.rootDir = "programs"
@@ -1106,9 +1157,10 @@ OpenMPMPIConf = TAUConfiguration([mpi, openmp], "OPENMP,OMPT", [
                                  matmultF90])  # ["NPB-MZ/BT","NPB-MZ/IS"])
 # ["NPB-OMP/BT","NPB-OMP/IS"])
 OpariConf = TAUConfiguration([opari], "SERIAL,OPARI", [
-                             matmultF90Serial, ompCxx])
+                             matmultF90Serial, ompCxx, ompColdStart])
 OpenMPConf = TAUConfiguration([openmp], "SERIAL,OPENMP,OMPT", [
                               ompCxx, matmultF90Serial, gompWrapper,
+                              ompColdStart,
                               ebsStressOmp, lockStressOmp])  # ["NPB-OMP/BT","NPB-OMP/IS"])
 MPIPthreadConf = TAUConfiguration([mpi, pthread], "PTHREAD", [matmultF90])
 
@@ -1124,7 +1176,7 @@ oneAPIConf = TAUConfiguration(["level_zero"],"SERIAL,LEVEL_ZERO",[gpuCheckL0, on
 # ,PAPI "NPB-MPI/BT","NPB-MPI/IS"
 MPIConf = TAUConfiguration([mpi], "MPI,PDT", [
     matmultF90, NPBBT, validateMpiC, validateMpiF, validatePdtMpiGF,
-    mpiModernTest, mpiF08Test, ebsStressMpi,
+    mpiModernTest, mpiF08Test, mpiPthreadCheck, ebsStressMpi,
 ])
 #MVAPICHConf = TAUConfiguration([mpi], "MVAPICH2,MPI,PDT", [matmultF90ProfileOnlyMPI])
 
@@ -1156,6 +1208,7 @@ PThreadConf = TAUConfiguration([pthread], "SERIAL,PTHREAD", [
                                pthreadTestCpp, matmultF90Serial,
                                papiCheckPthread,
                                ebsStressPthread, lockStressPthread,
+                               teardownStress,
                                ioMemCheckPthread,
                                overheadBenchPthread])
 

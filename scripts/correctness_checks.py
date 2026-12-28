@@ -1885,6 +1885,230 @@ def validate_dyninst_profiles(use_xml=False):
     return len(failures) == 0, summary, failures, warnings
 
 
+# ---------------------------------------------------------------------------
+# 8. Runtime Lifecycle & Concurrency Correctness Validators
+# ---------------------------------------------------------------------------
+
+def validate_profile_metadata_xml(profiles=None):
+    """Validate embedded <metadata>...</metadata> XML blocks across flat profile files.
+
+    Broad invariant catching torn/truncated/malformed XML metadata caused by
+    concurrent teardown or metadata serialization races.
+    """
+    failures = []
+    warnings = []
+
+    if profiles is None:
+        profiles = sorted(glob.glob("profile.*.*.*"))
+        if not profiles:
+            for md in sorted(glob.glob("MULTI_*")):
+                if os.path.isdir(md):
+                    profiles.extend(sorted(glob.glob(os.path.join(md, "profile.*.*.*"))))
+
+    if not profiles:
+        return True, "", failures, warnings
+
+    checked = 0
+    for pf in profiles:
+        try:
+            with open(pf, "r", encoding="utf-8", errors="replace") as fh:
+                # Metadata lives in the profile header (first few lines).
+                header_chunks = []
+                in_meta = False
+                for idx, line in enumerate(fh):
+                    if "<metadata>" in line:
+                        in_meta = True
+                    if in_meta:
+                        header_chunks.append(line)
+                        if "</metadata>" in line:
+                            break
+                    elif idx >= 10:
+                        break
+        except OSError as exc:
+            failures.append(f"Profile XML metadata check failed: unreadable {pf}: {exc}")
+            if len(failures) >= 5:
+                break
+            continue
+
+        if not header_chunks:
+            continue
+
+        joined = "".join(header_chunks)
+        start = joined.find("<metadata>")
+        end = joined.find("</metadata>", start)
+        if end < 0:
+            failures.append(f"Profile '{pf}' has truncated <metadata> block (missing </metadata>)")
+            if len(failures) >= 5:
+                break
+            continue
+
+        snippet = joined[start : end + len("</metadata>")]
+        if "\x00" in snippet:
+            failures.append(f"Profile '{pf}' <metadata> contains embedded NUL byte(s)")
+            if len(failures) >= 5:
+                break
+            continue
+
+        try:
+            root = ET.fromstring(snippet)
+        except ET.ParseError as exc:
+            failures.append(f"Profile '{pf}' has malformed <metadata> XML: {exc}")
+            if len(failures) >= 5:
+                break
+            continue
+
+        if len(root.findall("attribute")) == 0:
+            failures.append(f"Profile '{pf}' <metadata> contains 0 <attribute> entries")
+            if len(failures) >= 5:
+                break
+            continue
+
+        checked += 1
+
+    summary = (
+        f"Flat profile XML metadata OK: {checked} profile(s) verified"
+        if checked > 0
+        else ""
+    )
+    return len(failures) == 0, summary, failures, warnings
+
+
+def validate_mpi_thread_counts(
+    expected_per_rank=3,
+    required_worker_func="mpi_pthread_worker_work",
+    use_xml=False,
+):
+    """Verify exact per-rank thread profile counts on MPI+pthread apps.
+
+    Catches spurious OpenMPI/MPICH/PMIx/UCX daemon thread registration under
+    tau_exec -io -memory as well as missing user worker thread profiles.
+    """
+    failures = []
+    warnings = []
+
+    rank_threads = {}  # rank -> set[thr]
+    rank_worker_hits = {}  # rank -> set[thr] that recorded required_worker_func
+
+    if use_xml:
+        if not os.path.isfile("tauprofile.xml"):
+            return False, "", ["MPI thread-count check failed: tauprofile.xml not found"], warnings
+        try:
+            parsed = parse_merged_xml_profiles("tauprofile.xml")
+        except Exception as exc:
+            return False, "", [f"MPI thread-count XML parse failed: {exc}"], warnings
+        for _tid, td in parsed["threads"].items():
+            r, thr = td["rank"], td["thr"]
+            rank_threads.setdefault(r, set()).add(thr)
+            tlist = td["timers_by_metric"].get("TIME")
+            if tlist is None and td["timers_by_metric"]:
+                tlist = next(iter(td["timers_by_metric"].values()))
+            for t in (tlist or []):
+                if t["flat"] and required_worker_func in t["name"] and t["calls"] >= 1:
+                    rank_worker_hits.setdefault(r, set()).add(thr)
+                    break
+    else:
+        candidates = _find_time_or_default_profiles()
+        if not candidates:
+            return False, "", ["MPI thread-count check failed: no profile files found"], warnings
+        for pf in candidates:
+            r, _c, thr = _rank_ctx_thr(pf)
+            rank_threads.setdefault(r, set()).add(thr)
+            try:
+                timers, _ues = parse_profile_full(pf)
+            except OSError as exc:
+                return False, "", [f"MPI thread-count check unreadable {pf}: {exc}"], warnings
+            for t in timers:
+                if t["flat"] and required_worker_func in t["name"] and t["calls"] >= 1:
+                    rank_worker_hits.setdefault(r, set()).add(thr)
+                    break
+
+    if len(rank_threads) < 2:
+        failures.append(
+            f"MPI thread-count check expected >=2 MPI ranks, found {len(rank_threads)}"
+        )
+
+    expected_workers = max(expected_per_rank - 1, 0)
+    for r in sorted(rank_threads.keys()):
+        thrs = sorted(rank_threads[r])
+        if len(thrs) != expected_per_rank:
+            failures.append(
+                f"rank {r}: found {len(thrs)} thread profile(s) {thrs} "
+                f"(expected exactly {expected_per_rank}: main + {expected_workers} user workers; "
+                f"extra profiles indicate spurious MPI/PMIx/UCX daemon thread registration)"
+            )
+        hits = sorted(rank_worker_hits.get(r, set()))
+        if expected_workers > 0 and len(hits) < expected_workers:
+            failures.append(
+                f"rank {r}: '{required_worker_func}' seen on {len(hits)} thread(s) {hits} "
+                f"(expected >= {expected_workers} worker threads)"
+            )
+
+    summary = (
+        f"MPI thread-count check OK: {len(rank_threads)} ranks, "
+        f"exactly {expected_per_rank} thread profiles/rank (no spurious daemon threads)"
+    )
+    return len(failures) == 0, summary, failures, warnings
+
+
+def validate_omp_cold_start(resolved_env=None, use_xml=False):
+    """Verify concurrent OpenMP cold-start registration produced OMP_NUM_THREADS distinct profiles."""
+    failures = []
+    warnings = []
+    if use_xml:
+        return True, "OpenMP cold-start check skipped for merged XML", failures, warnings
+
+    resolved_env = resolved_env or {}
+    try:
+        expected_threads = int(resolved_env.get("OMP_NUM_THREADS", "4"))
+    except (TypeError, ValueError):
+        expected_threads = 4
+
+    candidates = _find_time_or_default_profiles()
+    if not candidates:
+        return False, "", ["OpenMP cold-start check failed: no profile files found"], warnings
+
+    threads_seen = {}
+    for pf in candidates:
+        _r, _c, thr = _rank_ctx_thr(pf)
+        try:
+            timers, _ues = parse_profile_full(pf)
+        except OSError as exc:
+            return False, "", [f"OpenMP cold-start check unreadable {pf}: {exc}"], warnings
+        threads_seen[thr] = [t for t in timers if t["flat"]]
+
+    if len(threads_seen) != expected_threads:
+        failures.append(
+            f"OpenMP cold-start check expected exactly {expected_threads} distinct thread "
+            f"profiles (OMP_NUM_THREADS={expected_threads}), found {len(threads_seen)}: "
+            f"{sorted(threads_seen.keys())}"
+        )
+
+    for thr in sorted(threads_seen.keys()):
+        flat = threads_seen[thr]
+        w_row = _find_flat_timer(flat, "omp_cold_worker")
+        l_row = _find_flat_timer(flat, "omp_cold_leaf_work")
+        if w_row is None:
+            failures.append(f"thread {thr}: missing 'omp_cold_worker' timer")
+        elif int(round(w_row["calls"])) != 1 or w_row["incl"] <= 0.0:
+            failures.append(
+                f"thread {thr}: 'omp_cold_worker' calls={w_row['calls']:.0f} "
+                f"Incl={w_row['incl']:.4g} (expected calls=1, Incl>0)"
+            )
+        if l_row is None:
+            failures.append(f"thread {thr}: missing 'omp_cold_leaf_work' timer")
+        elif int(round(l_row["calls"])) != 5 or l_row["excl"] <= 0.0:
+            failures.append(
+                f"thread {thr}: 'omp_cold_leaf_work' calls={l_row['calls']:.0f} "
+                f"Excl={l_row['excl']:.4g} (expected calls=5, Excl>0)"
+            )
+
+    summary = (
+        f"OpenMP cold-start check OK: {len(threads_seen)}/{expected_threads} distinct thread "
+        f"profiles, each with omp_cold_worker=1x and omp_cold_leaf_work=5x"
+    )
+    return len(failures) == 0, summary, failures, warnings
+
+
 def validate_runtime_feature_env(env_name, resolved_env=None, use_xml=False):
     """Verify targeted runtime feature environments actually produced their outputs."""
     failures = []
