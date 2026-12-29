@@ -165,7 +165,10 @@ int main(int argc, char **argv) {
     static const int counts[3] = {2, 4, 8};
     int w, nt;
 #else
-    enum { NUM_WORKERS = 6, NUM_WAVES = 10, WAVE_WIDTH = 2 };
+    /* 6 persistent workers + 18*4 = 72 ephemeral threads (78 total) crosses
+     * power-of-2 per-thread table growth boundaries (16 -> 32 -> 64) while
+     * sibling workers concurrently read timers, PAPI, metadata, and dumps. */
+    enum { NUM_WORKERS = 6, NUM_WAVES = 18, WAVE_WIDTH = 4 };
     pthread_t workers[NUM_WORKERS];
     int worker_ids[NUM_WORKERS];
     pthread_t ew[WAVE_WIDTH];

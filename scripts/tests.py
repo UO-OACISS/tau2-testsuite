@@ -629,6 +629,8 @@ class TestApp:
         self.dyninstVerify = False
         self.expectedThreadsPerRank = 0
         self.ompColdStartVerify = False
+        self.lifecycleMemVerify = False
+        self.shlibBfdVerify = False
         self.traceExpectedFuncs = []
 
     def matches(self, selector):
@@ -854,6 +856,30 @@ ompColdStart.tauEnv = [smokeEnv]
 ompColdStart.timeout = 90
 ompColdStart.expectedStdout = "OMP_COLD_START_OK"
 ompColdStart.ompColdStartVerify = True
+
+# Broad C++/glibc memory-wrapper (atexit/on_exit/thread_local) & exit() flush check
+lifecycleMemCheck = TestApp("lifecycle_mem_check", "./lifecycle_mem_check", tauExample=False, name="lifecycle_mem_check")
+lifecycleMemCheck.rootDir = "programs"
+lifecycleMemCheck.buildCommand = "make clean; make"
+lifecycleMemCheck.useTauComp = True
+lifecycleMemCheck.tauBuilders = [DefaultTauBuild, CompInstTauBuild]
+lifecycleMemCheck.tauExec = [ioMemExec]
+lifecycleMemCheck.tauEnv = [ioMemCheckEnv]
+lifecycleMemCheck.timeout = 90
+lifecycleMemCheck.expectedStdout = "LIFECYCLE_MEM_CHECK_OK"
+lifecycleMemCheck.lifecycleMemVerify = True
+
+# Shared-library (DT_NEEDED + dlopen) CompInst / TauBfd ELF VMA symbol resolution check
+shlibBfdCheck = TestApp("shlib_bfd_check", "./shlib_bfd_check", tauExample=False, name="shlib_bfd_check")
+shlibBfdCheck.rootDir = "programs"
+shlibBfdCheck.buildCommand = "make clean; make"
+shlibBfdCheck.useTauComp = True
+shlibBfdCheck.tauBuilders = [DefaultTauBuild, CompInstTauBuild]
+shlibBfdCheck.tauExec = [noExec]
+shlibBfdCheck.tauEnv = [smokeEnv]
+shlibBfdCheck.timeout = 90
+shlibBfdCheck.expectedStdout = "SHLIB_BFD_CHECK_OK"
+shlibBfdCheck.shlibBfdVerify = True
 
 overheadBenchPthread = TestApp("overhead_bench", "./overhead_bench_pthread", tauExample=False)
 overheadBenchPthread.rootDir = "programs"
@@ -1199,6 +1225,7 @@ SerConf = TAUConfiguration([], "SERIAL,PDT", [
     throttleCheck,
     ioMemCheckSerial,
     ioMemCheckCpp,
+    shlibBfdCheck,
     validateC, validateCpp,
     validateFflink, validateFclink, validateFcpplink,
     validateCompF, validatePdtC, validatePdtF, validatePdtGF,
@@ -1209,6 +1236,7 @@ PThreadConf = TAUConfiguration([pthread], "SERIAL,PTHREAD", [
                                papiCheckPthread,
                                ebsStressPthread, lockStressPthread,
                                teardownStress,
+                               lifecycleMemCheck,
                                ioMemCheckPthread,
                                overheadBenchPthread])
 

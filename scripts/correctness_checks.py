@@ -382,6 +382,7 @@ def validate_perfetto_trace(
     packet_count = 0
     track_descriptors = {}  # uuid -> name
     process_tracks = set()
+    process_pids = {}       # uuid -> pid (int)
     seq_event_names = {}    # seq_id -> {iid: name}
     seq_default_track = {}  # seq_id -> default track_uuid
 
@@ -450,6 +451,7 @@ def validate_perfetto_trace(
                 td_uuid = None
                 td_name = ""
                 is_proc = False
+                proc_pid = None
                 for tdf, tdw, tdv in _iter_proto_fields(mv, td_span[0], td_span[1]):
                     if tdf == 1 and tdw == 0:
                         td_uuid = tdv
@@ -458,7 +460,9 @@ def validate_perfetto_trace(
                     elif tdf == 3 and tdw == 2:
                         is_proc = True
                         for prf, prw, prv in _iter_proto_fields(mv, tdv[0], tdv[1]):
-                            if prf == 6 and prw == 2 and not td_name:
+                            if prf == 1 and prw == 0:
+                                proc_pid = prv
+                            elif prf == 6 and prw == 2 and not td_name:
                                 td_name = bytes(mv[prv[0]:prv[1]]).decode("utf-8", errors="replace")
                     elif tdf == 4 and tdw == 2:
                         for thf, thw, thv in _iter_proto_fields(mv, tdv[0], tdv[1]):
@@ -468,6 +472,8 @@ def validate_perfetto_trace(
                     track_descriptors[td_uuid] = td_name
                     if is_proc:
                         process_tracks.add(td_uuid)
+                        if proc_pid is not None:
+                            process_pids[td_uuid] = proc_pid
 
             if interned_span is not None:
                 ev_map = seq_event_names.setdefault(seq_id, {})
@@ -581,6 +587,29 @@ def validate_perfetto_trace(
             failures.append(
                 f"Perfetto trace missing expected function/event '{func_sub}'"
             )
+
+    if process_pids:
+        kthreadd_tracks = [
+            f"{track_descriptors.get(u, str(u))}(pid={p})"
+            for u, p in sorted(process_pids.items())
+            if p == 2
+        ]
+        if kthreadd_tracks:
+            failures.append(
+                f"Perfetto ProcessDescriptor uses pid=2 (kthreadd hijack): "
+                f"{', '.join(kthreadd_tracks[:5])}"
+            )
+        if expect_mpi and len(process_pids) >= 2:
+            pid_vals = list(process_pids.values())
+            if len(set(pid_vals)) != len(pid_vals):
+                failures.append(
+                    f"Perfetto MPI trace has duplicate ProcessDescriptor PIDs: {sorted(pid_vals)}"
+                )
+            bad_pids = [p for p in pid_vals if p <= 2]
+            if bad_pids:
+                failures.append(
+                    f"Perfetto MPI trace has reserved/invalid ProcessDescriptor PID(s) <= 2: {bad_pids}"
+                )
 
     if expect_mpi:
         has_mpi_slice = any("MPI_" in n for n in observed_names)
@@ -2105,6 +2134,125 @@ def validate_omp_cold_start(resolved_env=None, use_xml=False):
     summary = (
         f"OpenMP cold-start check OK: {len(threads_seen)}/{expected_threads} distinct thread "
         f"profiles, each with omp_cold_worker=1x and omp_cold_leaf_work=5x"
+    )
+    return len(failures) == 0, summary, failures, warnings
+
+
+def validate_lifecycle_mem_check(use_xml=False):
+    """Verify programs/lifecycle_mem_check/ tracked user thread_local allocations
+    without false-positive MEMORY LEAK! or Memory Error! reports from glibc
+    __cxa_atexit / on_exit / __cxa_thread_atexit_impl bookkeeping."""
+    failures = []
+    warnings = []
+    if use_xml:
+        return True, "Lifecycle memory check skipped for merged XML", failures, warnings
+
+    candidates = _find_time_or_default_profiles()
+    if not candidates:
+        return False, "", ["Lifecycle memory check failed: no profile files found"], warnings
+
+    all_ues = {}
+    worker_alloc_matches = []
+    worker_free_matches = []
+
+    for pf in candidates:
+        try:
+            _timers, ues = parse_profile_full(pf)
+        except OSError as exc:
+            return False, "", [f"Lifecycle memory check unreadable {pf}: {exc}"], warnings
+        m_tid = re.search(r"profile\.\d+\.\d+\.(\d+)$", os.path.basename(pf))
+        is_worker = bool(m_tid and int(m_tid.group(1)) > 0)
+        for ename, stats in ues.items():
+            all_ues.setdefault(ename, []).append(stats)
+            if ename.startswith("Heap Allocate : ") and (
+                "TlsBufferHolder" in ename or "tls_worker_body" in ename or "worker_thread_fn" in ename
+            ):
+                worker_alloc_matches.append(stats)
+            elif ename.startswith("Heap Free : ") and (
+                "TlsBufferHolder" in ename
+                or "tls_worker_body" in ename
+                or "worker_thread_fn" in ename
+                or (is_worker and ename == "Heap Free : .TAU application")
+            ):
+                worker_free_matches.append(stats)
+
+    for ename in sorted(all_ues.keys()):
+        if ename.startswith("Memory Error!"):
+            failures.append(f"unexpected memory error event: '{ename}'")
+        elif ename.startswith("MEMORY LEAK!"):
+            merged_leak = _merge_ue(all_ues[ename])
+            failures.append(
+                f"false-positive memory leak reported: '{ename}' ({merged_leak})"
+            )
+
+    # Confirm user thread_local 32768-byte allocations across 4 pthreads WERE measured
+    # (guards against the memory wrapper being left suppressed/disabled).
+    alloc_agg = _merge_ue(worker_alloc_matches)
+    free_agg = _merge_ue(worker_free_matches)
+    if alloc_agg is None or alloc_agg["num"] < 4 or alloc_agg["total"] < 4.0 * 32768.0 - 1.0:
+        failures.append(
+            f"expected >=4 user thread_local allocations totaling >=131072 B, got {alloc_agg}"
+        )
+    if free_agg is None or free_agg["num"] < 4 or free_agg["total"] < 4.0 * 32768.0 - 1.0:
+        failures.append(
+            f"expected >=4 user thread_local frees totaling >=131072 B, got {free_agg}"
+        )
+
+    summary = (
+        "Lifecycle memory check OK: 0 false leaks across >32 atexit/on_exit + "
+        "4 pthread thread_local destructors; user 4x32768 B alloc/free verified"
+    )
+    return len(failures) == 0, summary, failures, warnings
+
+
+def validate_shlib_bfd_profiles(use_xml=False):
+    """Verify programs/shlib_bfd_check/ resolved exact function symbols and call
+    counts across both DT_NEEDED and dlopen()-loaded shared libraries."""
+    failures = []
+    warnings = []
+    if use_xml:
+        return True, "Shared-library BFD check skipped for merged XML", failures, warnings
+
+    candidates = _find_time_or_default_profiles()
+    if not candidates:
+        return False, "", ["Shared-library BFD check failed: no profile files found"], warnings
+
+    prof0 = next((pf for pf in candidates if _rank_ctx_thr(pf) == (0, 0, 0)), candidates[0])
+    try:
+        timers, _ues = parse_profile_full(prof0)
+    except OSError as exc:
+        return False, "", [f"Shared-library BFD check unreadable {prof0}: {exc}"], warnings
+
+    flat = [t for t in timers if t["flat"]]
+    expected = [
+        ("shlib_alpha_work", 5),
+        ("shlib_beta_work", 7),
+        ("shlib_dlopen_work", 3),
+    ]
+    for sym, exp_calls in expected:
+        matches = [
+            t for t in flat
+            if re.search(rf"\b{re.escape(sym)}\b", t["name"]) and "UNRESOLVED" not in t["name"]
+        ]
+        if not matches:
+            failures.append(
+                f"Shared-library BFD check ({prof0}): missing resolved symbol '{sym}'"
+            )
+            continue
+        got_calls = int(round(sum(t["calls"] for t in matches)))
+        tot_excl = sum(t["excl"] for t in matches)
+        if got_calls != exp_calls:
+            failures.append(
+                f"Shared-library BFD check ({prof0}): '{sym}' calls={got_calls} (expected {exp_calls})"
+            )
+        if tot_excl <= 0.0:
+            failures.append(
+                f"Shared-library BFD check ({prof0}): '{sym}' Excl={tot_excl} (expected > 0)"
+            )
+
+    summary = (
+        f"Shared-library BFD check OK ({os.path.basename(prof0)}): "
+        f"shlib_alpha_work=5x, shlib_beta_work=7x, shlib_dlopen_work=3x resolved"
     )
     return len(failures) == 0, summary, failures, warnings
 

@@ -4708,6 +4708,16 @@ def RunAllTests(config, buildApps):
                                             use_xml=useXml,
                                         )
                                         _report_check_result(ok_oc, sum_oc, fail_oc, warn_oc, testName)
+                                    if getattr(tauTest, "lifecycleMemVerify", False) and tauExec.useMemory:
+                                        ok_lm, sum_lm, fail_lm, warn_lm = correctness_checks.validate_lifecycle_mem_check(
+                                            use_xml=useXml
+                                        )
+                                        _report_check_result(ok_lm, sum_lm, fail_lm, warn_lm, testName)
+                                    if getattr(tauTest, "shlibBfdVerify", False):
+                                        ok_sb, sum_sb, fail_sb, warn_sb = correctness_checks.validate_shlib_bfd_profiles(
+                                            use_xml=useXml
+                                        )
+                                        _report_check_result(ok_sb, sum_sb, fail_sb, warn_sb, testName)
                                     ok_rf, sum_rf, fail_rf, warn_rf = correctness_checks.validate_runtime_feature_env(
                                         envSet.name, resolved_env=resolvedEnv, use_xml=useXml
                                     )
