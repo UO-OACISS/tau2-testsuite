@@ -631,6 +631,7 @@ class TestApp:
         self.ompColdStartVerify = False
         self.lifecycleMemVerify = False
         self.shlibBfdVerify = False
+        self.llvmMinInstVerify = ""
         self.traceExpectedFuncs = []
 
     def matches(self, selector):
@@ -962,6 +963,33 @@ selectCheck.timeout = 60
 selectCheck.expectedStdout = "SELECT_CHECK_OK"
 selectCheck.selectVerify = True
 
+# Explicit TAU_COMPILER_MIN_INSTRUCTION_COUNT override checks (LLVM plugin only)
+llvmMinInstLow = TestApp(
+    "llvm_min_inst_check", "./llvm_min_inst_low", tauExample=False, name="llvm_min_inst_low"
+)
+llvmMinInstLow.rootDir = "programs"
+llvmMinInstLow.buildCommand = "make clean; make low"
+llvmMinInstLow.useTauComp = True
+llvmMinInstLow.tauBuilders = [LLVMTauBuild]
+llvmMinInstLow.tauExec = [noExec]
+llvmMinInstLow.tauEnv = [smokeEnv]
+llvmMinInstLow.timeout = 60
+llvmMinInstLow.expectedStdout = "LLVM_MIN_INST_CHECK_OK"
+llvmMinInstLow.llvmMinInstVerify = "low"
+
+llvmMinInstHigh = TestApp(
+    "llvm_min_inst_check", "./llvm_min_inst_high", tauExample=False, name="llvm_min_inst_high"
+)
+llvmMinInstHigh.rootDir = "programs"
+llvmMinInstHigh.buildCommand = "make clean; make high"
+llvmMinInstHigh.useTauComp = True
+llvmMinInstHigh.tauBuilders = [LLVMTauBuild]
+llvmMinInstHigh.tauExec = [noExec]
+llvmMinInstHigh.tauEnv = [smokeEnv]
+llvmMinInstHigh.timeout = 60
+llvmMinInstHigh.expectedStdout = "LLVM_MIN_INST_CHECK_OK"
+llvmMinInstHigh.llvmMinInstVerify = "high"
+
 # TAU's built-in selective-instrumentation parser unit suite across all consumers
 # (pdt, dyninst, runtime-plugin, llvm, shell, salt).
 selectParserSuite = TestApp(
@@ -1221,6 +1249,8 @@ SerConf = TAUConfiguration([], "SERIAL,PDT", [
     forkTest,
     papiCheckSerial,
     selectCheck,
+    llvmMinInstLow,
+    llvmMinInstHigh,
     selectParserSuite,
     throttleCheck,
     ioMemCheckSerial,

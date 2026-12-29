@@ -4415,11 +4415,11 @@ def _is_salt_available():
 
 def _is_llvm_plugin_available(tau_stub):
     """Return True if the active TAU stub built and installed the LLVM plugin."""
-    plug_dir = _read_tau_makefile_value("TAU_PLUGIN_DIR", tau_stub)
-    plug_name = _read_tau_makefile_value("TAU_LLVM_PLUGIN", tau_stub)
-    if not plug_dir or not plug_name:
+    shared_dir = _resolve_tau_shared_dir(tau_stub)
+    if not shared_dir:
         return False
-    return os.path.isfile(os.path.join(plug_dir, plug_name))
+    plug_dir = os.path.join(shared_dir, "plugins", "lib")
+    return os.path.isfile(os.path.join(plug_dir, "TAU_Profiling.so"))
 
 
 def RunAllTests(config, buildApps):
@@ -4718,6 +4718,12 @@ def RunAllTests(config, buildApps):
                                             use_xml=useXml
                                         )
                                         _report_check_result(ok_sb, sum_sb, fail_sb, warn_sb, testName)
+                                    llvm_mi_mode = getattr(tauTest, "llvmMinInstVerify", "")
+                                    if llvm_mi_mode:
+                                        ok_mi, sum_mi, fail_mi, warn_mi = correctness_checks.validate_llvm_min_inst_check(
+                                            llvm_mi_mode, use_xml=useXml
+                                        )
+                                        _report_check_result(ok_mi, sum_mi, fail_mi, warn_mi, testName)
                                     ok_rf, sum_rf, fail_rf, warn_rf = correctness_checks.validate_runtime_feature_env(
                                         envSet.name, resolved_env=resolvedEnv, use_xml=useXml
                                     )

@@ -2344,3 +2344,82 @@ def validate_runtime_feature_env(env_name, resolved_env=None, use_xml=False):
         )
 
     return True, "", failures, warnings
+
+
+def validate_llvm_min_inst_check(mode, use_xml=False):
+    """Validate explicit TAU_COMPILER_MIN_INSTRUCTION_COUNT overrides on
+    programs/llvm_min_inst_check/ under LLVMTauBuild (TAU_Profiling.so).
+
+    - mode == 'low'  (TAU_COMPILER_MIN_INSTRUCTION_COUNT=1):
+        llvm_tiny_leaf (7), llvm_compact_loop (5), llvm_large_func (3) all present.
+    - mode == 'high' (TAU_COMPILER_MIN_INSTRUCTION_COUNT=100):
+        llvm_large_func (3) present; llvm_tiny_leaf and llvm_compact_loop absent.
+    """
+    failures = []
+    warnings = []
+    all_timers = []
+
+    if use_xml and os.path.isfile("tauprofile.xml"):
+        try:
+            parsed = parse_merged_xml_profiles("tauprofile.xml")
+            for tdata in parsed["threads"].values():
+                tmap = tdata["timers_by_metric"]
+                tlist = tmap.get("TIME") or (next(iter(tmap.values())) if tmap else [])
+                all_timers.extend(tlist)
+        except Exception as exc:
+            return False, "", [f"Failed to parse tauprofile.xml: {exc}"], warnings
+    else:
+        for p in _find_time_or_default_profiles():
+            timers, _ = parse_profile_full(p)
+            all_timers.extend(timers)
+
+    if not all_timers:
+        return False, "", ["No profile timers found for llvm_min_inst_check"], warnings
+
+    tiny = _find_flat_timer(all_timers, "llvm_tiny_leaf")
+    loop = _find_flat_timer(all_timers, "llvm_compact_loop")
+    large = _find_flat_timer(all_timers, "llvm_large_func")
+
+    if mode == "low":
+        for label, entry, exp_calls in [
+            ("llvm_tiny_leaf", tiny, 7),
+            ("llvm_compact_loop", loop, 5),
+            ("llvm_large_func", large, 3),
+        ]:
+            if entry is None:
+                failures.append(
+                    f"TAU_COMPILER_MIN_INSTRUCTION_COUNT=1 missing expected '{label}'"
+                )
+            elif not _approx_eq(entry["calls"], exp_calls, tol=0.5):
+                failures.append(
+                    f"TAU_COMPILER_MIN_INSTRUCTION_COUNT=1 '{label}' calls={entry['calls']} != {exp_calls}"
+                )
+        summary = (
+            "LLVM min-instruction override OK (count=1): "
+            "llvm_tiny_leaf=7x, llvm_compact_loop=5x, llvm_large_func=3x"
+        )
+    elif mode == "high":
+        if large is None:
+            failures.append(
+                "TAU_COMPILER_MIN_INSTRUCTION_COUNT=100 missing expected 'llvm_large_func'"
+            )
+        elif not _approx_eq(large["calls"], 3, tol=0.5):
+            failures.append(
+                f"TAU_COMPILER_MIN_INSTRUCTION_COUNT=100 'llvm_large_func' calls={large['calls']} != 3"
+            )
+        if tiny is not None:
+            failures.append(
+                f"TAU_COMPILER_MIN_INSTRUCTION_COUNT=100 unexpectedly instrumented 'llvm_tiny_leaf' (calls={tiny['calls']})"
+            )
+        if loop is not None:
+            failures.append(
+                f"TAU_COMPILER_MIN_INSTRUCTION_COUNT=100 unexpectedly instrumented 'llvm_compact_loop' (calls={loop['calls']})"
+            )
+        summary = (
+            "LLVM min-instruction override OK (count=100): "
+            "llvm_large_func=3x, llvm_tiny_leaf + llvm_compact_loop filtered"
+        )
+    else:
+        return False, "", [f"Unknown llvm_min_inst_check mode '{mode}'"], warnings
+
+    return len(failures) == 0, summary, failures, warnings
