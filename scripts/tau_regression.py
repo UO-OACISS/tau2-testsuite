@@ -12,6 +12,7 @@ import fnmatch
 import re
 import shlex
 import signal
+import socket
 #import cgi
 import html
 import math
@@ -4861,6 +4862,11 @@ if __name__ == "__main__":
         help="Optional suffix appended to the remote test_root directory "
              "(enables isolated concurrent ad-hoc runs without colliding with cron).",
     )
+    _parser.add_argument(
+        "--slurm-node", default="", metavar="NODE",
+        help="Override/pin the SLURM '-w <NODE>' target in srun commands "
+             "(used when runtests.py selects a fallback host).",
+    )
     _args = _parser.parse_args()
 
     selectedConfig = _args.configuration
@@ -4992,6 +4998,43 @@ function toggleAll(open) {
 
     outputHeader("Configuration: " + config.name)
 
+    if _args.slurm_node:
+        def _pin_srun(cmd_str, node):
+            if not cmd_str or os.path.basename(_extract_launcher(cmd_str)) != "srun":
+                return cmd_str
+            toks = shlex.split(cmd_str)
+            out = []
+            i = 0
+            replaced = False
+            while i < len(toks):
+                t = toks[i]
+                if t in ("-w", "--nodelist") and i + 1 < len(toks):
+                    out.extend(["-w", node])
+                    replaced = True
+                    i += 2
+                    continue
+                if t.startswith("--nodelist="):
+                    out.extend(["-w", node])
+                    replaced = True
+                    i += 1
+                    continue
+                if t.startswith("-w") and len(t) > 2:
+                    out.extend(["-w", node])
+                    replaced = True
+                    i += 1
+                    continue
+                out.append(t)
+                i += 1
+            if not replaced:
+                out = [out[0], "-w", node] + out[1:]
+            return " ".join(shlex.quote(x) for x in out)
+
+        if config.mpiBefore:
+            config.mpiBefore = _pin_srun(config.mpiBefore, _args.slurm_node)
+        if config.seqBefore:
+            config.seqBefore = _pin_srun(config.seqBefore, _args.slurm_node)
+        output(f"Pinned SLURM target node to '{_args.slurm_node}' (mpiBefore: {config.mpiBefore})")
+
     if config.path != "":
         prependPath(config.path, config)
 
@@ -5092,8 +5135,9 @@ function toggleAll(open) {
 
     if _OVERHEAD_SAMPLES:
         outputHeader("Measurement Overhead Summary")
+        oh_host = socket.gethostname().split(".")[0]
         oh_record = overhead_tracker.build_overhead_record(
-            config.name, config.gitHash, _OVERHEAD_SAMPLES
+            config.name, config.gitHash, _OVERHEAD_SAMPLES, host=oh_host
         )
         print(overhead_tracker.format_overhead_html(oh_record))
         for oh_warn in overhead_tracker.check_immediate_invariants(_OVERHEAD_SAMPLES):

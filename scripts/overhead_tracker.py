@@ -91,25 +91,32 @@ def build_overhead_record(
     git_hash: str,
     samples: dict[str, dict],
     timestamp: str | None = None,
+    host: str = "",
 ) -> dict:
     """Construct a JSON-serializable overhead summary record for one run."""
     if timestamp is None:
         timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
     if isinstance(git_hash, bytes):
         git_hash = git_hash.decode("utf-8", errors="replace")
-    return {
+    rec = {
         "platform": platform,
         "timestamp": timestamp,
         "git": (git_hash or "unknown")[:12],
         "samples": samples,
     }
+    host = (host or "").strip()
+    if host:
+        rec["host"] = host
+    return rec
 
 
 def format_overhead_html(record: dict) -> str:
     """Render an HTML summary table plus the machine-readable JSON marker."""
     samples = record.get("samples", {})
+    host = (record.get("host") or "").strip()
+    host_suffix = f" ({_html.escape(host)})" if host else ""
     rows = [
-        "<details open><summary><b>TAU Measurement Overhead Summary</b></summary>",
+        f"<details open><summary><b>TAU Measurement Overhead Summary{host_suffix}</b></summary>",
         "<pre>",
         f"{'Mode':<26} {'Base (ns)':>10} {'Inst (ns)':>10} {'OH 1T (ns)':>11} "
         f"{'OH 4T (ns)':>11} {'4T Scale':>9} {'RSS (KB)':>10}",
@@ -178,24 +185,46 @@ def evaluate_against_history(
     record: dict,
     history: list[dict],
     window: int = ROLLING_WINDOW,
+    primary_host: str = "",
 ) -> tuple[list[str], list[str]]:
     """Compare record against the rolling median of the last `window` clean runs.
+
+    When `record` carries a `"host"` field, history is filtered to matching
+    hosts so heterogeneous failover nodes (e.g., Zen 2 vs Zen 3 vs Zen 4) each
+    maintain an independent rolling baseline inside the same JSONL file.
+    Legacy records without `"host"` are treated as belonging to `primary_host`
+    (or matched when `primary_host` is unspecified).
 
     Returns (regression_warnings, summary_lines).
     """
     platform = record.get("platform", "unknown")
+    cur_host = (record.get("host") or "").strip()
+    primary_host = (primary_host or "").strip()
+    is_fallback_host = bool(cur_host and primary_host and cur_host != primary_host)
+    label = f"{platform}@{cur_host}" if is_fallback_host else platform
     samples = record.get("samples", {})
-    recent = history[-window:] if window > 0 else history
+
+    if cur_host:
+        filtered = []
+        for r in history:
+            rh = (r.get("host") or "").strip()
+            if rh == cur_host:
+                filtered.append(r)
+            elif not rh and (not primary_host or cur_host == primary_host):
+                filtered.append(r)
+        recent = filtered[-window:] if window > 0 else filtered
+    else:
+        recent = history[-window:] if window > 0 else history
 
     warnings: list[str] = []
     summary_lines: list[str] = []
 
     # Always apply immediate no-history checks too.
     for w in check_immediate_invariants(samples):
-        warnings.append(f"{platform}: {w}")
+        warnings.append(f"{label}: {w}")
 
     if not recent:
-        summary_lines.append(f"{platform}: establishing initial overhead baseline ({len(samples)} mode(s))")
+        summary_lines.append(f"{label}: establishing initial overhead baseline ({len(samples)} mode(s))")
         return warnings, summary_lines
 
     for mode, cur in sorted(samples.items()):
@@ -225,11 +254,11 @@ def evaluate_against_history(
             delta = cur_1t - med_1t
             pct = (delta / med_1t * 100.0) if med_1t > 0 else 0.0
             summary_lines.append(
-                f"{platform} [{mode}]: 1T={cur_1t:.1f} ns (med={med_1t:.1f} ns, {pct:+.1f}%)"
+                f"{label} [{mode}]: 1T={cur_1t:.1f} ns (med={med_1t:.1f} ns, {pct:+.1f}%)"
             )
             if delta > ABS_NS_FLOOR and med_1t > 0 and (delta / med_1t) > REL_NS_THRESHOLD:
                 warnings.append(
-                    f"{platform} [{mode}]: 1T overhead regression: "
+                    f"{label} [{mode}]: 1T overhead regression: "
                     f"{cur_1t:.1f} ns vs {len(hist_1t)}-run median {med_1t:.1f} ns ({pct:+.1f}%)"
                 )
 
@@ -239,7 +268,7 @@ def evaluate_against_history(
             pct4 = (delta4 / med_4t * 100.0) if med_4t > 0 else 0.0
             if delta4 > ABS_NS_FLOOR and med_4t > 0 and (delta4 / med_4t) > REL_NS_THRESHOLD:
                 warnings.append(
-                    f"{platform} [{mode}]: 4T overhead regression: "
+                    f"{label} [{mode}]: 4T overhead regression: "
                     f"{cur_4t:.1f} ns vs {len(hist_4t)}-run median {med_4t:.1f} ns ({pct4:+.1f}%)"
                 )
 
@@ -249,7 +278,7 @@ def evaluate_against_history(
             pct_rss = (delta_rss / med_rss * 100.0) if med_rss > 0 else 0.0
             if delta_rss > ABS_RSS_FLOOR_KB and med_rss > 0 and (delta_rss / med_rss) > REL_RSS_THRESHOLD:
                 warnings.append(
-                    f"{platform} [{mode}]: peak RSS regression: "
+                    f"{label} [{mode}]: peak RSS regression: "
                     f"{cur_rss} KB vs {len(hist_rss)}-run median {med_rss:.0f} KB ({pct_rss:+.1f}%)"
                 )
 

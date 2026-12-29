@@ -83,6 +83,7 @@ class Configuration:
         self.spack = []
         self.envVars = {'TAU_TRACK_SIGNALS': '1', 'TAU_ECHO_BACKTRACE': '1'}
         self.url = ""
+        self.fallback_urls = []  # Optional ordered failover SSH hosts (probed before rsync/launch)
         self.remoteHome = ""  # set in scripts/local_settings.py
         self.python = "-python3 -pthread"
         self.use_libpython = False
@@ -485,12 +486,19 @@ tmpconfig.multiplex_metrics = (
     "PAPI_TOT_INS:PAPI_TOT_CYC:PAPI_BR_INS:PAPI_BR_MSP"
 )
 #tmpconfig.libunwind = "-unwind=download"
-# Pin SLURM partition 'greece' to gilgamesh (avoiding illyad, which lacks
-# libpmi.so.0 and Zen 3 PAPI counters) so MPI jobs stay on-node and can run
-# out of local NVMe /tmp/regression instead of shared NFS.
-tmpconfig.mpiBefore = "srun -p greece -w gilgamesh -n 4"
+# Partition 'triad' spans gilgamesh (Zen 3), illyad (Zen 2), and odyssey (Zen 4).
+# Default to gilgamesh on local NVMe /tmp/regression; runtests.py probes
+# fallback_urls (illyad, odyssey) and pins -w <chosen_node> so build and MPI
+# execution always stay on the same healthy node. When all nodes fail SLURM,
+# runtests.py falls back to gilgamesh so non-MPI tests still run.
+tmpconfig.mpiBefore = "srun -p triad -w gilgamesh -n 4"
 tmpconfig.mpiCommand = "srun"
 tmpconfig.mpi = "-mpi"
+# Ensure Cray PE wrappers (cc/CC) precede /opt/rh/gcc-toolset-13/root/usr/bin/cc
+# on illyad/odyssey, and ensure /opt/cray/pe/lib64 (libpmi.so.0) is discoverable
+# on illyad where it is not listed in /etc/ld.so.cache.
+tmpconfig.path = "/opt/cray/pe/craype/default/bin"
+tmpconfig.ld_library_path = "/opt/cray/pe/lib64"
 #tmpconfig.useropt = " -useropt=-g\\ -O2"
 # Use Cray PE UCX (craype-network-ucx + cray-mpich-ucx/8.1.30) to bypass
 # gilgamesh's broken /opt/mvapich/tpl/lib/libefa.so.1 pulled in by Cray OFI.
@@ -502,6 +510,7 @@ tmpconfig.spack = [ "python%gcc@8.5.0" ]
 tmpconfig.cleanBFD=True
 tmpconfig.envVars |= {'EXTRA_FFLAGS':'-noswitcherror'}
 tmpconfig.url = "gilgamesh.nic.uoregon.edu"
+tmpconfig.fallback_urls = ["illyad", "odyssey"]
 tmpconfig.use_libpython = True
 # Cray MPICH's NVIDIA build (nvidia/23.3 ABI across 8.1.25..9.0.1) does not
 # ship mpi_f08.mod or Fortran 2008 symbols in libmpifort_nvidia.so.
@@ -520,6 +529,7 @@ tmpconfig.mpi = "-mpi"
 tmpconfig.mpiCommand = "srun"
 tmpconfig.envVars |= {'DEFAULT_FFLAGS':'-O3', 'LEGACY_FFLAGS':''}  # Cray ftn rejects -std=legacy
 tmpconfig.url = "gary.nic.uoregon.edu"
+tmpconfig.fallback_urls = ["roberta"]
 tmpconfig.runroot = "/home/users/wspear/regression"
 #tmpconfig.modules=[ "craype-x86-rome", "PrgEnv-nvhpc", "gcc/12.2.0",  "nvhpc/23.5"  ]  #"gcc/12.2"]  #"nvhpc/22.11"]
 #tmpconfig.spack=[  "nvhpc+mpi" ] #, "mpich%nvhpc"   ]  #"/2v5nfh", "/uvtby3g"]   #"mpich%nvhpc@22.11"]

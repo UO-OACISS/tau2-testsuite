@@ -537,6 +537,150 @@ def _host_staging_lock(url: str, remote_home: str, run_tag: str = ""):
             pass
 
 
+# ── Host availability / failover probing ───────────────────────────────────────
+
+def _extract_launcher_name(cmd_str: str) -> str:
+    """Return basename of the launcher executable in a command prefix, or ''."""
+    if not cmd_str or not cmd_str.strip():
+        return ""
+    try:
+        toks = shlex.split(cmd_str)
+    except ValueError:
+        toks = cmd_str.split()
+    return os.path.basename(toks[0]) if toks else ""
+
+
+def _pin_slurm_node(cmd_str: str, short_host: str) -> str:
+    """Rewrite an srun command prefix to pin '-w <short_host>'."""
+    if _extract_launcher_name(cmd_str) != "srun":
+        return cmd_str
+    try:
+        toks = shlex.split(cmd_str)
+    except ValueError:
+        toks = cmd_str.split()
+    out: list[str] = []
+    i = 0
+    replaced = False
+    while i < len(toks):
+        t = toks[i]
+        if t in ("-w", "--nodelist") and i + 1 < len(toks):
+            out.extend(["-w", short_host])
+            replaced = True
+            i += 2
+            continue
+        if t.startswith("--nodelist=") or (t.startswith("-w") and len(t) > 2):
+            out.extend(["-w", short_host])
+            replaced = True
+            i += 1
+            continue
+        out.append(t)
+        i += 1
+    if not replaced:
+        out = [out[0], "-w", short_host] + out[1:]
+    return " ".join(shlex.quote(x) for x in out)
+
+
+def _probe_candidate_host(cfg, cand_url: str, timeout: int = 20) -> tuple[bool, bool, str]:
+    """Probe whether `cand_url` is SSH-reachable and (if srun is used) can
+    allocate SLURM resources immediately on itself.
+
+    Returns (ssh_ok, ready_ok, detail).
+    """
+    short_host = cand_url.split(".")[0]
+    uses_srun = (_extract_launcher_name(getattr(cfg, "mpiBefore", "")) == "srun")
+    if uses_srun:
+        pinned = _pin_slurm_node(cfg.mpiBefore, short_host)
+        remote_cmd = f"bash -l -c {shlex.quote(pinned + ' --job-name=tau_host_probe --immediate=5 true')}"
+    else:
+        remote_cmd = "true"
+
+    cmd = [
+        "ssh",
+        "-o", "BatchMode=yes",
+        "-o", "ConnectTimeout=10",
+        cand_url,
+        remote_cmd,
+    ]
+    try:
+        r = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            text=True,
+            errors="replace",
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return (False, False, f"probe timed out after {timeout}s")
+
+    if r.returncode == 0:
+        return (True, True, "ok")
+
+    out_lines = [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip()]
+    detail = out_lines[-1][:140] if out_lines else f"rc={r.returncode}"
+    if r.returncode == 255:
+        return (False, False, f"SSH failed: {detail}")
+    return (True, False, detail)
+
+
+def resolve_target_hosts(active_cfgs: list, lprint) -> None:
+    """Resolve fallback_urls for any active config before rsync/launch.
+
+    Probes [cfg.url] + cfg.fallback_urls in order and selects the first host
+    that passes SSH + (for srun configs) an immediate SLURM allocation on
+    itself, pinning --slurm-node when a fallback is chosen.
+
+    If ALL candidates fail, retains the original cfg.url so tau_regression.py
+    runs on the primary target and its SLURM sanity check falls back cleanly
+    to non-MPI tests.
+    """
+    for cfg in active_cfgs:
+        primary_url = getattr(cfg, "_primary_url", cfg.url)
+        cfg._primary_url = primary_url
+        cfg._slurm_node = ""
+
+        fallbacks = [u for u in getattr(cfg, "fallback_urls", []) if u and u != primary_url]
+        if not fallbacks or not primary_url:
+            continue
+
+        candidates = [primary_url] + fallbacks
+        uses_srun = (_extract_launcher_name(getattr(cfg, "mpiBefore", "")) == "srun")
+        failures: list[str] = []
+        chosen: str | None = None
+
+        for cand in candidates:
+            ssh_ok, ready_ok, detail = _probe_candidate_host(cfg, cand)
+            if ready_ok:
+                chosen = cand
+                break
+            failures.append(f"{cand} ({detail})")
+
+        if chosen is not None:
+            cfg.url = chosen
+            if chosen != primary_url:
+                short_host = chosen.split(".")[0]
+                if uses_srun:
+                    cfg._slurm_node = short_host
+                lprint(
+                    f"  [failover] {cfg.name}: using fallback '{chosen}' "
+                    f"(skipped: {'; '.join(failures)})"
+                )
+            else:
+                lprint(f"  [host-check] {cfg.name}: primary '{primary_url}' is available")
+        else:
+            # All candidates failed (e.g., SLURM down/drained across the
+            # partition): stay on the original target so checkSlurmAvailability
+            # skips MPI tests and runs non-MPI tests on the primary host.
+            cfg.url = primary_url
+            cfg._slurm_node = ""
+            lprint(
+                f"  [failover] {cfg.name}: all candidates unavailable "
+                f"({'; '.join(failures)}) — falling back to original target "
+                f"'{primary_url}' (non-MPI tests will still run if SSH is up)"
+            )
+
+
 # ── Local-to-remote copy ───────────────────────────────────────────────────────
 
 # Controller-only paths anchored at REPO_ROOT that remote workers never read.
@@ -628,6 +772,8 @@ def _build_remote_cmd(platform: str, cfg, profile_checks: bool = False,
         if skip_tests else ""
     )
     tag_arg = f" --run-tag {shlex.quote(run_tag)}" if run_tag else ""
+    slurm_node = getattr(cfg, "_slurm_node", "")
+    slurm_node_arg = f" --slurm-node {shlex.quote(slurm_node)}" if slurm_node else ""
 
     steps = [
         # Only module-load Python when python3 is missing or < 3.12; avoids
@@ -666,7 +812,7 @@ def _build_remote_cmd(platform: str, cfg, profile_checks: bool = False,
         f"cd {runroot}",
         # Export TAU_PROFILE_CHECKS when requested; tau_regression.py reads this.
         *((["export TAU_PROFILE_CHECKS=1"] if profile_checks else [])),
-        f"time python3 {dest}/scripts/tau_regression.py {platform} {runroot}{tests_arg}{skip_tests_arg}{tag_arg}",
+        f"time python3 {dest}/scripts/tau_regression.py {platform} {runroot}{tests_arg}{skip_tests_arg}{tag_arg}{slurm_node_arg}",
     ]
     return " && ".join(steps)
 
@@ -871,7 +1017,12 @@ def check_and_publish(
         if oh_rec is not None:
             hist_path = OVERHEAD_HIST_DIR / f"{name}.jsonl"
             history = overhead_tracker.load_history(hist_path)
-            oh_warns, oh_lines = overhead_tracker.evaluate_against_history(oh_rec, history)
+            cfg_obj = configs.configurations.get(name)
+            primary_url = getattr(cfg_obj, "_primary_url", getattr(cfg_obj, "url", "")) if cfg_obj else ""
+            primary_host = primary_url.split(".")[0] if primary_url else ""
+            oh_warns, oh_lines = overhead_tracker.evaluate_against_history(
+                oh_rec, history, primary_host=primary_host
+            )
             for ln in oh_lines:
                 lprint(f"  [overhead] {ln}")
             for w in oh_warns:
@@ -1164,6 +1315,11 @@ def _main_locked(args: argparse.Namespace, active_cfgs: list) -> int:
             t0 = time.monotonic()
             lprint("=== ensure_npb ===")
             ensure_npb()
+            lprint(f"  done in {time.monotonic()-t0:.0f}s")
+
+            t0 = time.monotonic()
+            lprint("=== resolve_target_hosts ===")
+            resolve_target_hosts(active_cfgs, lprint)
             lprint(f"  done in {time.monotonic()-t0:.0f}s")
 
             t0 = time.monotonic()
