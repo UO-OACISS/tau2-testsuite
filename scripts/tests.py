@@ -195,6 +195,7 @@ ebsUnwindEnv = TauEnv("ebsUnwindEnv")
 ebsUnwindEnv.requiresLibunwind = True
 ebsUnwindEnv.ebsOnly = True
 ebsUnwindEnv.environment["TAU_EBS_UNWIND"] = "1"
+ebsUnwindEnv.environment["TAU_EBS_PERIOD"] = "1000"
 ebsUnwindEnv.environment["TAU_TRACE"] = "0"
 
 memLeakEnv = TauEnv("memLeakEnv")
