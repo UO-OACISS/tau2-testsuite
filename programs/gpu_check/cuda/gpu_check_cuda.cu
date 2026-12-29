@@ -181,13 +181,27 @@ int main(int argc, char **argv) {
         int conc_um = 0;
         cudaDeviceGetAttribute(&conc_um, cudaDevAttrConcurrentManagedAccess, dev);
         if (conc_um) {
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 13000)
+            cudaMemLocation dev_loc;
+            dev_loc.type = cudaMemLocationTypeDevice;
+            dev_loc.id = dev;
+            cudaMemPrefetchAsync(um_buf, um_bytes, dev_loc, 0, streams[0]);
+#else
             cudaMemPrefetchAsync(um_buf, um_bytes, dev, streams[0]);
+#endif
         }
         int um_blocks = (int)((um_elems + threads - 1) / threads);
         gpu_kernel_um<<<um_blocks, threads, 0, streams[0]>>>(um_buf, um_elems);
         CUDA_CHECK(cudaStreamSynchronize(streams[0]));
         if (conc_um) {
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 13000)
+            cudaMemLocation host_loc;
+            host_loc.type = cudaMemLocationTypeHost;
+            host_loc.id = 0;
+            cudaMemPrefetchAsync(um_buf, um_bytes, host_loc, 0, streams[0]);
+#else
             cudaMemPrefetchAsync(um_buf, um_bytes, cudaCpuDeviceId, streams[0]);
+#endif
             CUDA_CHECK(cudaStreamSynchronize(streams[0]));
         }
         for (size_t i = 0; i < um_elems; i += 4099) {

@@ -327,7 +327,7 @@ int main(int argc, char **argv) {
 
     for (argi = 1; argi < argc; argi++) {
         if (strcmp(argv[argi], "--multiplex") == 0) {
-            g_work_scale = 12UL;
+            g_work_scale = 50UL;
         }
     }
 

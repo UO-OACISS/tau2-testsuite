@@ -6,7 +6,7 @@ CFLAGS ?= -O2 -Wall
 all: throttle_check
 
 throttle_check: throttle_check.c
-	$(TAU_CC) $(CFLAGS) -o $@ $<
+	TAU_COMPILER_MIN_INSTRUCTION_COUNT=1 $(TAU_CC) $(CFLAGS) -o $@ $<
 
 clean:
 	rm -f throttle_check *.o *.pdb *.inst.* *.ppk *.pprof profile.* ebstrace.*

@@ -23,13 +23,13 @@
 #include <pthread.h>
 #include <unistd.h>
 
-#if (defined(__GNUC__) || defined(__clang__)) && !defined(PDT_PARSER) && !defined(__EDG__)
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(PDT_PARSER)
 #define NOINLINE __attribute__((noinline))
 #else
 #define NOINLINE
 #endif
 
-#if defined(PDT_PARSER) || defined(__EDG__) || (defined(__cplusplus) && (__cplusplus < 201103L))
+#if defined(PDT_PARSER) || (defined(__cplusplus) && (__cplusplus < 201103L))
 #define TLS_STORAGE
 #else
 #define TLS_STORAGE thread_local
@@ -44,7 +44,7 @@ static void dummy_atexit_handler(void) {
     g_atexit_ran = g_atexit_ran + 1;
 }
 
-#if defined(__GLIBC__) && !defined(PDT_PARSER) && !defined(__EDG__)
+#if defined(__GLIBC__) && !defined(PDT_PARSER)
 static void dummy_on_exit_handler(int status, void *arg) {
     (void)status;
     (void)arg;
@@ -121,7 +121,7 @@ static NOINLINE void register_many_exit_handlers(void) {
     for (int i = 0; i < 48; i++) {
         atexit(dummy_atexit_handler);
     }
-#if defined(__GLIBC__) && !defined(PDT_PARSER) && !defined(__EDG__)
+#if defined(__GLIBC__) && !defined(PDT_PARSER)
     for (int i = 0; i < 8; i++) {
         on_exit(dummy_on_exit_handler, NULL);
     }

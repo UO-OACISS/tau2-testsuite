@@ -1,4 +1,6 @@
-CXX ?= icpx
+ifeq ($(origin CXX),default)
+CXX := icpx
+endif
 CXXFLAGS ?= -fsycl -std=c++17 -O2 -g
 LDFLAGS ?=
 
