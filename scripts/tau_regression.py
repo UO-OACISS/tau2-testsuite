@@ -1191,6 +1191,47 @@ def resolveTestEnvironment(tauTest):
             resolved[var] = resolved_val
     return resolved
 
+def _collectBuildFailureDiagnostics(build_dir):
+    """Capture lightweight host/kernel crash context when a TAU build fails.
+
+    Only invoked on non-zero build exit (zero overhead on passing builds).
+    """
+    sections = []
+    diag_cmds = [
+        ("Host Load / Memory / Disk", "uptime; free -h 2>/dev/null || true; df -h . /tmp 2>/dev/null || true"),
+        (
+            "Recent Kernel Crash / OOM Lines (dmesg)",
+            "dmesg -T 2>/dev/null | grep -i -E 'oom|killed process|segfault|general protection|traps:' | tail -n 10 || true",
+        ),
+        (
+            "Recent systemd-coredump Entries (last 15m)",
+            "command -v coredumpctl >/dev/null 2>&1 && coredumpctl list --no-pager --since '15 minutes ago' 2>/dev/null | tail -n 6 || true",
+        ),
+    ]
+    for title, cmd in diag_cmds:
+        try:
+            proc = subprocess.run(
+                ["bash", "-c", cmd],
+                cwd=build_dir if os.path.isdir(build_dir) else None,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                errors="replace",
+            )
+            body = (proc.stdout or "").strip()
+            if body:
+                sections.append(f"=== {title} ===\n{body}")
+        except Exception:
+            continue
+    if sections:
+        print(
+            "<details><summary><b>Build Failure Diagnostics</b></summary><pre>\n"
+            + html.escape("\n\n".join(sections))
+            + "\n</pre></details>",
+            flush=True,
+        )
+
+
 def buildTAU(config, options):
     output("Building TAU with " + options)
     cdres=chdir(TAU_ROOT)
@@ -1204,6 +1245,8 @@ def buildTAU(config, options):
         #error("Error: failed to configure!")
         return retval
     retval = system(config.tauMake + " clean install" + config.makeExtra)
+    if retval != 0:
+        _collectBuildFailureDiagnostics(TAU_ROOT)
     #system("rm ./"+config.arch+"/lib/libTAU.so")
     #if retval != 0:
         #error("Error: failed to build TAU!")
@@ -2922,9 +2965,12 @@ def checkPapiProfiles(config, resolvedEnv, useXml, testName, negProfileWarnings=
         return
 
     time_ranks = set()
-    if os.path.isdir("MULTI__TIME"):
-        for tf in glob.glob(os.path.join("MULTI__TIME", "profile.*.*.*")):
-            time_ranks.add(_profile_rank_from_path(tf))
+    for time_dir in ("MULTI__TIME", "MULTI__TAUGPU_TIME"):
+        if os.path.isdir(time_dir):
+            for tf in glob.glob(os.path.join(time_dir, "profile.*.*.*")):
+                time_ranks.add(_profile_rank_from_path(tf))
+            if time_ranks:
+                break
     all_observed_ranks = set(time_ranks)
 
     for metric in papi_metrics:
@@ -3223,9 +3269,11 @@ def _check_io_mem_accuracy(mode, resolvedEnv, extra_args, useXml, testName):
 
     candidates = sorted(glob.glob("profile.*.*.*"))
     if not candidates:
-        time_dir = "MULTI__TIME"
-        if os.path.isdir(time_dir):
-            candidates = sorted(glob.glob(os.path.join(time_dir, "profile.*.*.*")))
+        for time_dir in ("MULTI__TIME", "MULTI__TAUGPU_TIME"):
+            if os.path.isdir(time_dir):
+                candidates = sorted(glob.glob(os.path.join(time_dir, "profile.*.*.*")))
+                if candidates:
+                    break
         if not candidates:
             for md in sorted(glob.glob("MULTI_*")):
                 candidates = sorted(glob.glob(os.path.join(md, "profile.*.*.*")))
@@ -4508,6 +4556,9 @@ def RunAllTests(config, buildApps):
                             if getattr(tauExec, "requiresCudaPcSampling", False) and not getattr(config, "cuda_pc_sampling", False):
                                 output("Skipping " + tauExec.name + " (cuda_pc_sampling not enabled on config)")
                                 continue
+                            if getattr(tauExec, "requiresRocmPcSampling", False) and not getattr(config, "rocm_pc_sampling", False):
+                                output("Skipping " + tauExec.name + " (rocm_pc_sampling not enabled on config)")
+                                continue
                             if(config.gomp and openmp in tauBuild.arguments):
                                 tauExec.gomp = True
                             else:
@@ -4979,6 +5030,25 @@ function toggleAll(open) {
             )
             end(-1)
         spackEnv="eval "+spackEnv+" "
+
+    # Auto-resolve LLVM_SYMBOLIZER_PATH for Intel oneAPI (icpx) builds if not
+    # already configured, so any compiler crash dump includes symbolized frames
+    # without hardcoding Spack install hashes in configs.py.
+    if "icpx" in getattr(config, "baseConfig", "") and not os.environ.get("LLVM_SYMBOLIZER_PATH"):
+        rc_sym, sym_out, sym_timed_out = _run_check_cmd(
+            'icpx_path=$(command -v icpx 2>/dev/null); '
+            'if [ -n "$icpx_path" ] && [ -x "$(dirname "$icpx_path")/compiler/llvm-symbolizer" ]; then '
+            '  printf "%s" "$(dirname "$icpx_path")/compiler/llvm-symbolizer"; '
+            'elif command -v llvm-symbolizer >/dev/null 2>&1; then '
+            '  command -v llvm-symbolizer; '
+            'fi',
+            timeout=10,
+            summary_label="Resolve LLVM_SYMBOLIZER_PATH",
+        )
+        sym_path = (sym_out or "").strip()
+        if rc_sym == 0 and not sym_timed_out and sym_path and os.path.isfile(sym_path):
+            setEnviron("LLVM_SYMBOLIZER_PATH", sym_path, config)
+
     printSysInfo(config)
 
     buildApps = build_app_list(

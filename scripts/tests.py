@@ -477,6 +477,7 @@ class TauExec:
         self.gpu = False
         self.gomp = False
         self.requiresCudaPcSampling = False
+        self.requiresRocmPcSampling = False
         self.isGpuPcSampling = False
         self.gpuBackend = ""
 
@@ -566,6 +567,7 @@ rocmActivityExec.gpuBackend = "rocm"
 
 rocmExec = TauExec(" -rocm_pc", "rocmExec") #-syscall
 rocmExec.useTauExec = True
+rocmExec.requiresRocmPcSampling = True
 rocmExec.isGpuPcSampling = True
 rocmExec.gpuBackend = "rocm"
 

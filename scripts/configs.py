@@ -87,6 +87,7 @@ class Configuration:
         self.python = "-python3 -pthread"
         self.use_libpython = False
         self.cuda_pc_sampling = False
+        self.rocm_pc_sampling = False
         self.test_no_pdt = False
         self.use_mpi_f08 = True
         self.use_dyninst = False
@@ -160,6 +161,7 @@ pegasus.pdt_config = ""
 pegasus.spack = [ "mpich%gcc" ] #, "python@:2" ]
 #pegasus.modules = [ "mpich/3.2-g" ]
 pegasus.url = "pegasus.nic.uoregon.edu"
+pegasus.makeExtra = " -j 16 "
 
 
 pegasus_intel = ModuleConfiguration("pegasus_intel", "x86_64")
@@ -181,10 +183,14 @@ pegasus_intel.mpi = "-mpi "  # "-mpi" -cc=mpicc -c++=mpicxx -fortran=mpif90
 pegasus_intel.mpiBefore = "mpirun -genv I_MPI_OFI_PROVIDER TCP  -np 4"
 pegasus_intel.mpiAfter = ""
 # , "mpi/openmpi-4.0_intel-20" "gcc/4.8"] #mpi-tor/openmpi-1.6.3_pgi-12.10 mpi-tor/openmpi-1.7_pgi-13 , "papi/5.4.3","mpi/openmpi-4.0_intel-20","mpi/openmpi-2.1_intel-18"
-pegasus_intel.spack = ["intel-oneapi-compilers","intel-oneapi-mpi" ] #, "python@:2"]#"mpi/openmpi-2.1_intel-18", "papi/5.6.0", "java", "gcc/7.3"]
+pegasus_intel.spack = ["intel-oneapi-compilers@2026.2.0", "intel-oneapi-mpi@2021.19.0"] #, "python@:2"]#"mpi/openmpi-2.1_intel-18", "papi/5.6.0", "java", "gcc/7.3"]
 #pegasus_intel.modules = ["papi/5.6.0", "java", "gcc/8.1", "mpi/openmpi-4.0_intel-20"]
 pegasus_intel.pdt_config = " -icpx "
 pegasus_intel.url = "pegasus.nic.uoregon.edu"
+# Cap make parallelism (pegasus and pegasus_intel build concurrently on the
+# same host). LLVM_SYMBOLIZER_PATH is auto-resolved from icpx after spack load
+# in tau_regression.py so crash dumps symbolize without hardcoding Spack hashes.
+pegasus_intel.makeExtra = " -j 8 "
 
 
 pegasus_pgi = ModuleConfiguration("pegasus_pgi", "x86_64")
@@ -479,7 +485,10 @@ tmpconfig.multiplex_metrics = (
     "PAPI_TOT_INS:PAPI_TOT_CYC:PAPI_BR_INS:PAPI_BR_MSP"
 )
 #tmpconfig.libunwind = "-unwind=download"
-tmpconfig.mpiBefore = "srun -p greece  -n 4"
+# Pin SLURM partition 'greece' to gilgamesh (avoiding illyad, which lacks
+# libpmi.so.0 and Zen 3 PAPI counters) so MPI jobs stay on-node and can run
+# out of local NVMe /tmp/regression instead of shared NFS.
+tmpconfig.mpiBefore = "srun -p greece -w gilgamesh -n 4"
 tmpconfig.mpiCommand = "srun"
 tmpconfig.mpi = "-mpi"
 #tmpconfig.useropt = " -useropt=-g\\ -O2"
@@ -493,7 +502,6 @@ tmpconfig.spack = [ "python%gcc@8.5.0" ]
 tmpconfig.cleanBFD=True
 tmpconfig.envVars |= {'EXTRA_FFLAGS':'-noswitcherror'}
 tmpconfig.url = "gilgamesh.nic.uoregon.edu"
-tmpconfig.runroot = "/home/users/wspear/regression"
 tmpconfig.use_libpython = True
 # Cray MPICH's NVIDIA build (nvidia/23.3 ABI across 8.1.25..9.0.1) does not
 # ship mpi_f08.mod or Fortran 2008 symbols in libmpifort_nvidia.so.

@@ -237,14 +237,15 @@ def parse_merged_xml_profiles(xml_path="tauprofile.xml"):
 
 
 def _find_time_or_default_profiles():
-    """Return sorted profile.*.*.* paths from cwd, MULTI__TIME, or first MULTI_*."""
+    """Return sorted profile.*.*.* paths from cwd, MULTI__TIME, MULTI__TAUGPU_TIME, or first MULTI_*."""
     candidates = sorted(glob.glob("profile.*.*.*"))
     if candidates:
         return candidates
-    if os.path.isdir("MULTI__TIME"):
-        candidates = sorted(glob.glob(os.path.join("MULTI__TIME", "profile.*.*.*")))
-        if candidates:
-            return candidates
+    for time_dir in ("MULTI__TIME", "MULTI__TAUGPU_TIME"):
+        if os.path.isdir(time_dir):
+            candidates = sorted(glob.glob(os.path.join(time_dir, "profile.*.*.*")))
+            if candidates:
+                return candidates
     for md in sorted(glob.glob("MULTI_*")):
         if os.path.isdir(md):
             candidates = sorted(glob.glob(os.path.join(md, "profile.*.*.*")))
@@ -1431,7 +1432,7 @@ def validate_mpi_message_accuracy(resolved_env=None, use_xml=False):
         for _tid, td in parsed["threads"].items():
             if td["thr"] != 0:
                 continue
-            tlist = td["timers_by_metric"].get("TIME")
+            tlist = td["timers_by_metric"].get("TIME") or td["timers_by_metric"].get("TAUGPU_TIME")
             if tlist is None and td["timers_by_metric"]:
                 tlist = next(iter(td["timers_by_metric"].values()))
             rank_data[td["rank"]] = (tlist or [], td["userevents"])
@@ -1709,7 +1710,7 @@ def validate_merged_xml_invariants(xml_path="tauprofile.xml"):
         # Check TIME metric (or first wall-clock metric)
         time_rows = None
         for mname, rows in td["timers_by_metric"].items():
-            if mname.upper() in ("TIME", "GET_TIME_OF_DAY", "WALL_CLOCK_TIME"):
+            if mname.upper() in ("TIME", "TAUGPU_TIME", "GET_TIME_OF_DAY", "WALL_CLOCK_TIME"):
                 time_rows = rows
                 break
         if time_rows is None:
@@ -2060,7 +2061,7 @@ def validate_mpi_thread_counts(
         for _tid, td in parsed["threads"].items():
             r, thr = td["rank"], td["thr"]
             rank_threads.setdefault(r, set()).add(thr)
-            tlist = td["timers_by_metric"].get("TIME")
+            tlist = td["timers_by_metric"].get("TIME") or td["timers_by_metric"].get("TAUGPU_TIME")
             if tlist is None and td["timers_by_metric"]:
                 tlist = next(iter(td["timers_by_metric"].values()))
             for t in (tlist or []):
@@ -2396,7 +2397,7 @@ def validate_llvm_min_inst_check(mode, use_xml=False):
             parsed = parse_merged_xml_profiles("tauprofile.xml")
             for tdata in parsed["threads"].values():
                 tmap = tdata["timers_by_metric"]
-                tlist = tmap.get("TIME") or (next(iter(tmap.values())) if tmap else [])
+                tlist = tmap.get("TIME") or tmap.get("TAUGPU_TIME") or (next(iter(tmap.values())) if tmap else [])
                 all_timers.extend(tlist)
         except Exception as exc:
             return False, "", [f"Failed to parse tauprofile.xml: {exc}"], warnings
