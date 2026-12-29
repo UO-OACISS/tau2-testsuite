@@ -1159,12 +1159,22 @@ def validate_gpu_accuracy(
         return _merge_ue(ev_list)
 
     if backend == "cuda":
-        # Exact top-level (non-context) events from TauGpu.cpp
-        h2d = _merge_ue(all_ues.get("Bytes copied from Host to Device", []))
-        d2d = _merge_ue(all_ues.get("Bytes copied from Device to Device", []))
-        d2h = _merge_ue(all_ues.get("Bytes copied from Device to Host", []))
+        # TauGpu.cpp records H2D/D2H on BOTH the virtual GPU stream threads
+        # (thr > 0, alongside D2D) and the initiating host thread (thr == 0,
+        # for callsite attribution). Aggregate per-side so we never double-count
+        # while still verifying both sides strictly.
+        gpu_ues = {}
+        host_ues = {}
+        for _pf, _r, thr, _t, ues in per_thread:
+            target = gpu_ues if thr > 0 else host_ues
+            for ename, stats in ues.items():
+                target.setdefault(ename, []).append(stats)
+
+        h2d = _merge_ue(gpu_ues.get("Bytes copied from Host to Device", []))
+        d2d = _merge_ue(gpu_ues.get("Bytes copied from Device to Device", []))
+        d2h = _merge_ue(gpu_ues.get("Bytes copied from Device to Host", []))
         if h2d is None:
-            failures.append("missing CUDA 'Bytes copied from Host to Device' user event")
+            failures.append("missing CUDA GPU-thread 'Bytes copied from Host to Device' user event")
         elif (
             h2d["num"] != 2
             or not _approx_eq(h2d["min"], ONE_MIB)
@@ -1172,22 +1182,44 @@ def validate_gpu_accuracy(
             or not _approx_eq(h2d["total"], FOUR_MIB)
         ):
             failures.append(
-                f"CUDA H2D mismatch: got n={h2d['num']} min={h2d['min']:.0f} "
+                f"CUDA GPU-thread H2D mismatch: got n={h2d['num']} min={h2d['min']:.0f} "
                 f"max={h2d['max']:.0f} total={h2d['total']:.0f} "
                 f"(expected n=2 min=1048576 max=3145728 total=4194304)"
             )
         if d2d is None:
-            failures.append("missing CUDA 'Bytes copied from Device to Device' user event")
+            failures.append("missing CUDA GPU-thread 'Bytes copied from Device to Device' user event")
         elif d2d["num"] != 1 or not _approx_eq(d2d["total"], TWO_MIB):
             failures.append(
-                f"CUDA D2D mismatch: got n={d2d['num']} total={d2d['total']:.0f} "
+                f"CUDA GPU-thread D2D mismatch: got n={d2d['num']} total={d2d['total']:.0f} "
                 f"(expected n=1 total=2097152)"
             )
         if d2h is None:
-            failures.append("missing CUDA 'Bytes copied from Device to Host' user event")
+            failures.append("missing CUDA GPU-thread 'Bytes copied from Device to Host' user event")
         elif d2h["num"] != 1 or not _approx_eq(d2h["total"], FOUR_MIB):
             failures.append(
-                f"CUDA D2H mismatch: got n={d2h['num']} total={d2h['total']:.0f} "
+                f"CUDA GPU-thread D2H mismatch: got n={d2h['num']} total={d2h['total']:.0f} "
+                f"(expected n=1 total=4194304)"
+            )
+
+        # Also validate host-thread attribution when present.
+        host_h2d = _merge_ue(host_ues.get("Bytes copied from Host to Device", []))
+        if host_h2d is not None and (
+            host_h2d["num"] != 2
+            or not _approx_eq(host_h2d["min"], ONE_MIB)
+            or not _approx_eq(host_h2d["max"], THREE_MIB)
+            or not _approx_eq(host_h2d["total"], FOUR_MIB)
+        ):
+            failures.append(
+                f"CUDA host-thread H2D mismatch: got n={host_h2d['num']} min={host_h2d['min']:.0f} "
+                f"max={host_h2d['max']:.0f} total={host_h2d['total']:.0f} "
+                f"(expected n=2 min=1048576 max=3145728 total=4194304)"
+            )
+        host_d2h = _merge_ue(host_ues.get("Bytes copied from Device to Host", []))
+        if host_d2h is not None and (
+            host_d2h["num"] != 1 or not _approx_eq(host_d2h["total"], FOUR_MIB)
+        ):
+            failures.append(
+                f"CUDA host-thread D2H mismatch: got n={host_d2h['num']} total={host_d2h['total']:.0f} "
                 f"(expected n=1 total=4194304)"
             )
 
