@@ -159,7 +159,9 @@ pegasus.mpiAfter = ""
 # "mpi/openmpi-4.0.1_gcc-8.1","gcc-9.3.0-gcc-4.8.5-a6plyj6", "mpich-3.3.2-gcc-9.3.0-zo67p4i",  binutils, "gcc/4.8"] #mpi-tor/openmpi-1.6.3_pgi-12.10 mpi-tor/openmpi-1.7_pgi-13 , "papi/5.4.3"
 #pegasus.modules = ["gcc/10.2.0"] #"mpi/openmpi-3.1.1_gcc-7.3",  "papi/5.6.0", "java"]
 pegasus.pdt_config = ""
-pegasus.spack = [ "mpich%gcc" ] #, "python@:2" ]
+# Pin RHEL 9 / GCC 15.2 MPICH so `spack load --first` does not pick up stale
+# RHEL 8 mpich@4.1.2 (built against removed /packages/gcc/12.2/bin/gcc).
+pegasus.spack = [ "mpich@5.0.3%gcc" ] #, "python@:2" ]
 #pegasus.modules = [ "mpich/3.2-g" ]
 pegasus.url = "pegasus.nic.uoregon.edu"
 pegasus.makeExtra = " -j 16 "
